@@ -11,7 +11,7 @@
      - `ampapi`: stdlib + `golang.org/x/time/rate` + `amcore-go/hls`.
      - `mp4`: stdlib + `github.com/Eyevinn/mp4ff` + `amcore-go/fairplay`.
      - `amhelper`, `cmd/amhelper`: stdlib + internal `amcore-go/{fairplay,widevine,hls,mp4,wrapper}` only (zero additional third-party deps).
-   - Heavyweight runtime/platform dependencies (`wazero`, `purego`, embedded `h264.wasm`) are isolated inside the independent nested Go module `github.com/AMDL-Web/amcore-go/motionvideo` so importing `amcore-go` never pulls them in.
+   - Heavyweight runtime/platform dependencies (`wazero`, `purego`, embedded decoder WebAssembly) are isolated inside the independent nested Go modules `github.com/AMDL-Web/amcore-go/motionvideo` and `github.com/AMDL-Web/amcore-go/player` so importing `amcore-go` never pulls them in.
 3. **Zero UI framework dependencies** — Every package (including `motionvideo`) is completely UI-agnostic. Desktop apps using `mygo/ui`, Wails, Gio, or Ebiten wrap `motionvideo.Decoder` with a few lines of glue.
 4. **Hardened defaults** — HTTPS-only + allowed-host credential pinning on both initial requests and redirect hops (`ampapi`), single-flight token/key deduplication, 429 cooldown gates, atomic `0600`/`0700` disk caches, and bounded response/file readers.
 
@@ -39,6 +39,14 @@
 | :--- | :--- | :--- |
 | **`motionvideo`** | `mp4ff`, `purego`, `wazero`, `amcore-go/hls` | UI-agnostic, `CGO_ENABLED=0` Apple Music animated-cover video decoder, HLS fetcher, and disk LRU cache. Exports `Frame{Image *image.RGBA, Duration time.Duration}` and `Decoder{Next, Rewind, Close}`. Uses macOS AVFoundation hardware decoding + Accelerate SIMD `vImagePermuteChannels_ARGB8888` via `purego` (`Play` / `PlayFile`), falling back to embedded `wasm/h264.wasm` (libavcodec compiled to WebAssembly) via `wazero` on `amd64`/`arm64` with optional disk compilation caching (`SetCacheDir`). Reuses `amcore-go/hls` for variant selection (`FetchByBounds`, `FetchByShortSide`, `DownloadByBounds`, `DownloadByShortSide`) and ships an atomic LRU `Cache`. |
 
+### Independent Nested Module (`github.com/AMDL-Web/amcore-go/player`)
+
+| Package | Third-Party Deps | Purpose & Key Capabilities |
+| :--- | :--- | :--- |
+| **`player`** | `purego`, `wazero`, `mygo` audio decoders, `amcore-go/mp4` | UI-agnostic, `CGO_ENABLED=0` progressive playback engine for ALAC, AAC-LC and HE-AAC in MP4. It downloads progressively to memory or a bounded disk cache, decodes as bytes arrive, opens and prefetches one track ahead, activates/pauses/resumes/seeks playback, applies Sound Check / loudness gain and a perceptual volume curve, can follow the output device's sample rate, measures a recent 24-band spectrum, and reports natural-end and starvation state through values and callbacks rather than a UI framework. |
+| **`player/audio`** | `purego` | Mixer and system audio output for macOS, Linux and Windows, originally MyGo's MIT-licensed `audio` package, with device sample-rate matching/restoration, seamless sample-rate switching, pause-at-0ms where supported, seeking and time stretching. Its MIT license remains in `player/audio/LICENSE`. |
+| **`player/heaac`** | `wazero`, `mygo` AAC decoder packages | HE-AAC decoding through FFmpeg's AAC decoder compiled to `wasm/aac.wasm` and run with `wazero`. AAC-LC continues to use MyGo's Go decoder. The embedded FFmpeg parts are LGPL-2.1-or-later; `player/heaac/wasm/build.sh` rebuilds the exact decoder from pinned FFmpeg sources, and `player/heaac/wasm/LGPL-2.1.txt` carries the license text. |
+
 ---
 
 ## How Consumers Use `amcore-go`
@@ -47,9 +55,9 @@
   - **CLI & Backend** imports root packages (`ampapi`, `hls`, `lyrics`, `fairplay`, `widevine`, `wrapper`, `mp4`) — replacing bespoke playlist parsers, TTML converters, Widevine/FairPlay plumbing, `MP4Box`/`ffmpeg` ALAC repair subprocesses, and wrapper connection management with one zero-CGo Go core.
   - **Desktop (`amdl-desktop`)** additionally imports `github.com/AMDL-Web/amcore-go/motionvideo` to decode animated covers in-process via AVFoundation (macOS) or `wazero` WASM (Windows/Linux), eliminating per-cover `ffmpeg` subprocesses while reading directly from its disk cache via `PlayFile`.
 - **`ringo` (native desktop Apple Music player)**:
-  - Imports `amhelper` directly in-process (`amhelper.Start` + `SetWrapper`) alongside `ampapi` and `lyrics` for FairPlay/Widevine streaming decryption, 1s fMP4 re-fragmentation, track+album Sound Check loudness (`tlou`+`alou`), resumable CDN Range streaming, and blobstore covers/uploads; imports `motionvideo` wrapped in a 5-line `mygo/ui.VideoDecoder` adapter.
+  - Imports `amhelper` directly in-process (`amhelper.Start` + `SetWrapper`) alongside `ampapi` and `lyrics` for FairPlay/Widevine streaming decryption, 1s fMP4 re-fragmentation, track+album Sound Check loudness (`tlou`+`alou`), resumable CDN Range streaming, and blobstore covers/uploads; imports `motionvideo` wrapped in a 5-line `mygo/ui.VideoDecoder` adapter; imports `player` for progressive cached playback, queue-ahead opening, fades, spectrum measurement, starvation detection and system audio output.
 - **`mygo-music-apple-music` (Electron / Node native plugin)**:
-  - Spawns the `cmd/amhelper` binary directly (exact stdin JSON → stdout `{"port","secret"}` handshake and full route compatibility, plus `/widevine/challenge` and `/widevine/keys` so the TypeScript plugin can drop its hand-rolled BigInt Widevine L3 CDM), or embeds root `amcore-go` packages (`ampapi`, `hls`, `lyrics`, `fairplay`, `widevine`, `wrapper`, `mp4`) with `CGO_ENABLED=0` across macOS, Linux, and Windows.
+  - Spawns the `cmd/amhelper` binary directly (exact stdin JSON → stdout `{"port","secret"}` handshake and full route compatibility, plus `/widevine/challenge` and `/widevine/keys` so the TypeScript plugin can drop its hand-rolled BigInt Widevine L3 CDM), or embeds root `amcore-go` packages (`ampapi`, `hls`, `lyrics`, `fairplay`, `widevine`, `wrapper`, `mp4`) plus `player` for the helper's playback engine with `CGO_ENABLED=0` across macOS, Linux, and Windows.
 - **`wrapper` / `wrapper-manager` tooling & MCP servers**:
   - Imports `wrapper`, `ampapi`, `hls`, and `lyrics` with minimal transitive dependencies (zero `mp4ff`, zero `wazero`, zero `purego`).
 
@@ -65,10 +73,15 @@ CGO_ENABLED=0 go test -count=1 ./...
 go test -race -count=1 ./...
 ```
 
-Nested `motionvideo` module:
+Nested `motionvideo` and `player` modules:
 
 ```bash
 cd motionvideo
+CGO_ENABLED=0 go vet ./...
+CGO_ENABLED=0 go test -count=1 ./...
+go test -race -count=1 ./...
+
+cd ../player
 CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -count=1 ./...
 go test -race -count=1 ./...
@@ -89,4 +102,6 @@ GOOS=darwin  GOARCH=arm64 CGO_ENABLED=0 go vet ./...
 Licensed under the **GNU Affero General Public License v3.0 (AGPL-3.0)** — see [LICENSE](LICENSE).
 
 Portions of `fairplay/` are translated from [Temari](https://github.com/WorldObservationLog/Temari) (MIT License; copyright notice preserved in `fairplay/doc.go`).
+
+`player/audio/` began as [MyGo](https://github.com/egoist/mygo)'s MIT-licensed `audio` package; its license remains in `player/audio/LICENSE`. `player/heaac/wasm/aac.wasm` contains FFmpeg's AAC decoder and libavutil alone; those FFmpeg parts are LGPL-2.1-or-later. Their pinned source and exact rebuild steps are in `player/heaac/wasm/build.sh`, and the license text is in `player/heaac/wasm/LGPL-2.1.txt`. Neither FFmpeg build includes FFmpeg's GPL or nonfree parts.
 
