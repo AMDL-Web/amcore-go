@@ -1,0 +1,743 @@
+package wrapper
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func writeEnvelope(w http.ResponseWriter, status, code int, msg string, data any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	raw, _ := json.Marshal(data)
+	_ = json.NewEncoder(w).Encode(envelope{Code: code, Msg: msg, Data: raw})
+}
+
+func loadFairPlayGolden(t *testing.T) (tmplJSON, ct, pt []byte) {
+	t.Helper()
+	read := func(ext string) []byte {
+		b, err := os.ReadFile(filepath.Join("..", "fairplay", "testdata", "track_1720704575_s1."+ext))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	return read("json"), read("ct"), read("pt")
+}
+
+func TestStatusAndCheck(t *testing.T) {
+	t.Run("wrapper-lite", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{
+				"regions": []string{"us"},
+				"name":    "alice@example.com",
+			})
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(Config{Address: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		st, err := c.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Ready || !st.LoggedIn || st.LoginSupported || st.Listed || st.Name != "alice@example.com" || len(st.Regions) != 1 || st.Regions[0] != "us" {
+			t.Fatalf("unexpected lite status: %+v", st)
+		}
+	})
+
+	t.Run("wrapper-manager and check", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/status":
+				writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{
+					"regions":     []string{"us", "jp"},
+					"clientCount": 2,
+					"ready":       true,
+					"instances": []map[string]any{
+						{"id": "uuid-1", "region": "us", "name": "a@example.com", "ready": true},
+						{"id": "uuid-2", "region": "jp", "name": "b@example.com", "ready": false},
+					},
+				})
+			case "/check":
+				var body struct {
+					ID string `json:"id"`
+				}
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body.ID == "missing" {
+					writeEnvelope(w, http.StatusOK, -1, msgNoSuchAccount, nil)
+					return
+				}
+				writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"id": body.ID, "ms": 42})
+			}
+		}))
+		defer srv.Close()
+
+		c, err := NewClient(Config{Address: srv.URL})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		st, err := c.Status(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !st.Ready || !st.LoggedIn || !st.LoginSupported || !st.Listed || len(st.Instances) != 2 {
+			t.Fatalf("unexpected manager status: %+v", st)
+		}
+
+		res, err := c.Check(context.Background(), "uuid-1")
+		if err != nil || res.ID != "uuid-1" || res.LatencyMS != 42 {
+			t.Fatalf("Check(uuid-1) = %+v, %v", res, err)
+		}
+		if _, err := c.Check(context.Background(), "missing"); !errors.Is(err, ErrAccountNotFound) {
+			t.Fatalf("Check(missing) err = %v, want ErrAccountNotFound", err)
+		}
+	})
+}
+
+func TestTokenAndAccountsProbe(t *testing.T) {
+	var tokenHits atomic.Int32
+	var tokenStatus atomic.Int32
+	tokenStatus.Store(http.StatusOK)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{
+				"regions":     []string{"us"},
+				"clientCount": 2,
+				"ready":       true,
+				"instances": []map[string]any{
+					{"id": "acc-1", "region": "us", "name": "a@example.com", "ready": true},
+					{"id": "acc-2", "region": "jp", "name": "b@example.com", "ready": false},
+				},
+			})
+		case "/token":
+			tokenHits.Add(1)
+			st := int(tokenStatus.Load())
+			switch st {
+			case http.StatusNotFound:
+				w.WriteHeader(http.StatusNotFound)
+			case http.StatusServiceUnavailable:
+				writeEnvelope(w, http.StatusServiceUnavailable, 503, "no logged-in account", nil)
+			default:
+				writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{
+					"region":          r.URL.Query().Get("region"),
+					"music_token":     "SECRET-TOKEN-" + r.URL.Query().Get("instance"),
+					"refreshed_at":    1700000000,
+					"next_refresh_at": 1700003600,
+				})
+			}
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Accounts probes /token once and caches capability.
+	accts, err := c.Accounts(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !accts.TokenSupported || len(accts.Accounts) != 1 || accts.Accounts[0].ID != "acc-1" {
+		t.Fatalf("Accounts = %+v", accts)
+	}
+	if _, err := c.Accounts(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if tokenHits.Load() != 1 {
+		t.Fatalf("expected 1 probe hit to /token, got %d", tokenHits.Load())
+	}
+
+	// Explicit instance + region query.
+	tok, err := c.Token(context.Background(), TokenQuery{Instance: "acc-1", Region: "us"})
+	if err != nil || tok.MusicToken != "SECRET-TOKEN-acc-1" || tok.Region != "us" {
+		t.Fatalf("Token = %+v, %v", tok, err)
+	}
+
+	// 503 -> ErrNoToken
+	tokenStatus.Store(http.StatusServiceUnavailable)
+	if _, err := c.MusicToken(context.Background(), "acc-1"); !errors.Is(err, ErrNoToken) {
+		t.Fatalf("expected ErrNoToken, got %v", err)
+	}
+
+	// 404 -> ErrTokenUnsupported (and updates cached probe)
+	tokenStatus.Store(http.StatusNotFound)
+	if _, err := c.MusicToken(context.Background(), "acc-1"); !errors.Is(err, ErrTokenUnsupported) {
+		t.Fatalf("expected ErrTokenUnsupported, got %v", err)
+	}
+	accts, err = c.Accounts(context.Background())
+	if err != nil || accts.TokenSupported {
+		t.Fatalf("expected TokenSupported=false after 404, got %+v, %v", accts, err)
+	}
+}
+
+func TestAuthBearerAndUnauthorized(t *testing.T) {
+	var seenAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAuth = r.Header.Get("Authorization")
+		switch seenAuth {
+		case "Bearer good-key":
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"regions": []string{"us"}})
+		case "Bearer wrapper-401":
+			writeEnvelope(w, http.StatusUnauthorized, 401, "account token rejected", nil)
+		default:
+			w.Header().Set("WWW-Authenticate", `Bearer realm="wrapper"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+		}
+	}))
+	defer srv.Close()
+
+	key := "bad-key"
+	c, err := NewClient(Config{Address: srv.URL}, WithToken(func() string { return key }))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	if _, err := c.Status(context.Background()); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized, got %v", err)
+	}
+	if nr, ok := ErrUnauthorized.(interface{ NonRetryable() bool }); !ok || !nr.NonRetryable() {
+		t.Fatal("ErrUnauthorized must report NonRetryable() == true")
+	}
+
+	// Wrapper's own JSON 401 envelope becomes *ReplyError, not ErrUnauthorized.
+	key = "wrapper-401"
+	_, err = c.Status(context.Background())
+	var reply *ReplyError
+	if !errors.As(err, &reply) || errors.Is(err, ErrUnauthorized) || reply.Code != 401 {
+		t.Fatalf("expected *ReplyError(401), got %v", err)
+	}
+
+	key = "good-key"
+	if _, err := c.Status(context.Background()); err != nil || seenAuth != "Bearer good-key" {
+		t.Fatalf("expected success with good-key, got err=%v auth=%q", err, seenAuth)
+	}
+
+	gen, err := GenerateKey()
+	if err != nil || len(gen) < 40 {
+		t.Fatalf("GenerateKey = %q, %v", gen, err)
+	}
+	if got := NormalizeAddress(" 127.0.0.1:8080/ "); got != "http://127.0.0.1:8080" {
+		t.Fatalf("NormalizeAddress = %q", got)
+	}
+}
+
+func TestMediaEndpoints(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/m3u8":
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"m3u8": "https://cdn.example/master-" + r.URL.Query().Get("adamId") + ".m3u8"})
+		case "/lyrics":
+			q := r.URL.Query()
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{
+				"lyrics": q.Get("adamId") + "|" + q.Get("syllable") + "|" + q.Get("language") + "|" + q.Get("script"),
+			})
+		case "/webplayback":
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"m3u8": "https://cdn.example/aac-" + r.URL.Query().Get("adamId") + ".m3u8"})
+		case "/license":
+			var body map[string]string
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"license": body["adamId"] + ":" + body["drm-type"]})
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	if u, err := c.M3U8(context.Background(), "123"); err != nil || u != "https://cdn.example/master-123.m3u8" {
+		t.Fatalf("M3U8 = %q, %v", u, err)
+	}
+	if lyr, err := c.Lyrics(context.Background(), "123", LyricsRequestOptions{Language: "zh-Hans", Syllable: true, Script: "en-Latn"}); err != nil || lyr != "123|1|zh-Hans|en-Latn" {
+		t.Fatalf("Lyrics = %q, %v", lyr, err)
+	}
+	if wp, err := c.WebPlayback(context.Background(), "123"); err != nil || wp != "https://cdn.example/aac-123.m3u8" {
+		t.Fatalf("WebPlayback = %q, %v", wp, err)
+	}
+	if lic, err := c.LicenseWithDRM(context.Background(), "123", "chal", "skd://k", "wv"); err != nil || lic != "123:wv" {
+		t.Fatalf("LicenseWithDRM = %q, %v", lic, err)
+	}
+}
+
+func TestKeyDecryptRetrySingleFlightLRUPinAndDirStore(t *testing.T) {
+	tmplJSON, ct, pt := loadFairPlayGolden(t)
+	var keyCalls atomic.Int32
+	var seenPrefetchAdamID atomic.Value
+	var failFirst atomic.Bool
+	failFirst.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/key" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		uri := r.URL.Query().Get("uri")
+		adamID := r.URL.Query().Get("adamId")
+		if uri == PrefetchKeyURI {
+			seenPrefetchAdamID.Store(adamID)
+		}
+		if uri == "skd://400" {
+			writeEnvelope(w, http.StatusOK, 400, "bad key", nil)
+			return
+		}
+		if uri == "skd://retry" && failFirst.CompareAndSwap(true, false) {
+			writeEnvelope(w, http.StatusInternalServerError, 500, "Invalid CKC error", nil)
+			return
+		}
+		keyCalls.Add(1)
+		time.Sleep(15 * time.Millisecond) // allow concurrent single-flight callers to coalesce
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(tmplJSON) + `}`))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	store := NewDirStore(dir, 2)
+	c, err := NewClient(
+		Config{Address: srv.URL},
+		WithTemplateStore(store),
+		WithTemplateCacheSize(1),
+		WithRetryDelays([]time.Duration{time.Millisecond, time.Millisecond}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// 1. Single-flight deduplication + real FairPlay decryption.
+	var wg sync.WaitGroup
+	errs := make([]error, 8)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sess, err := c.NewDecryptSession(context.Background(), "999")
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			defer sess.Close()
+			buf := bytes.Clone(ct)
+			out, err := sess.DecryptFragment("skd://retry", [][]byte{buf})
+			if err != nil {
+				errs[idx] = err
+				return
+			}
+			if !bytes.Equal(out[0], pt) {
+				errs[idx] = errors.New("plaintext mismatch")
+			}
+		}(i)
+	}
+	wg.Wait()
+	for i, e := range errs {
+		if e != nil {
+			t.Fatalf("worker %d failed: %v", i, e)
+		}
+	}
+	if keyCalls.Load() != 1 {
+		t.Fatalf("expected 1 successful /key call via single-flight, got %d", keyCalls.Load())
+	}
+
+	// 2. 4xx client fault does not retry.
+	before := keyCalls.Load()
+	if _, err := c.Key(context.Background(), "999", "skd://400"); err == nil {
+		t.Fatal("expected error for 400 key")
+	}
+	if keyCalls.Load() != before {
+		t.Fatal("unexpected success call on 400")
+	}
+
+	// 3. Prefetch key uses adamId=0 and stays pinned across LRU eviction.
+	if _, err := c.Key(context.Background(), "12345", PrefetchKeyURI); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := seenPrefetchAdamID.Load().(string); got != PrefetchAdamID {
+		t.Fatalf("prefetch adamId = %q, want %q", got, PrefetchAdamID)
+	}
+	if _, err := c.Key(context.Background(), "999", "skd://other1"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.Key(context.Background(), "999", "skd://other2"); err != nil {
+		t.Fatal(err)
+	}
+	callsAfterOthers := keyCalls.Load()
+	// Prefetch key must still be cached in RAM (pinned).
+	if _, err := c.Key(context.Background(), "999", PrefetchKeyURI); err != nil {
+		t.Fatal(err)
+	}
+	if keyCalls.Load() != callsAfterOthers {
+		t.Fatal("pinned prefetch key was evicted")
+	}
+
+	// 4. DirStore warm-start on a brand-new Client requires zero HTTP /key calls.
+	c2, err := NewClient(Config{Address: srv.URL}, WithTemplateStore(store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if _, err := c2.Key(context.Background(), "999", "skd://other2"); err != nil {
+		t.Fatal(err)
+	}
+	if keyCalls.Load() != callsAfterOthers {
+		t.Fatalf("expected warm-start DirStore hit, got extra HTTP calls (%d -> %d)", callsAfterOthers, keyCalls.Load())
+	}
+
+	// 5. DirStore pruned down to maxEntries=2.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonCount := 0
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			jsonCount++
+		}
+	}
+	if jsonCount > 2 {
+		t.Fatalf("DirStore retained %d files, want <= 2", jsonCount)
+	}
+
+	// 6. InvalidateKey drops both RAM and DirStore copies, forcing a fresh fetch.
+	c2.InvalidateKey("skd://other2")
+	if _, err := c2.Key(context.Background(), "999", "skd://other2"); err != nil {
+		t.Fatal(err)
+	}
+	if keyCalls.Load() != callsAfterOthers+1 {
+		t.Fatal("InvalidateKey did not force fresh /key fetch")
+	}
+}
+
+func TestLoginTwoStepAndLogout(t *testing.T) {
+	t.Run("unsupported on bare wrapper-lite", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"regions": []string{"us"}})
+		}))
+		defer srv.Close()
+		c, _ := NewClient(Config{Address: srv.URL})
+		defer c.Close()
+		if _, err := c.StartLogin(context.Background(), "u", "p"); !errors.Is(err, ErrLoginUnsupported) {
+			t.Fatalf("expected ErrLoginUnsupported, got %v", err)
+		}
+	})
+
+	t.Run("2FA flow and logout on wrapper-manager", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/status":
+				writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"regions": []string{}, "clientCount": 0, "ready": true})
+			case "/login":
+				var body loginBody
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				switch {
+				case body.Username == "limit":
+					writeEnvelope(w, http.StatusOK, -1, msgAccountLimit+" (10)", nil)
+				case body.Username == "already":
+					writeEnvelope(w, http.StatusOK, -1, msgAlreadyLoggedIn, nil)
+				case body.Code == "":
+					writeEnvelope(w, http.StatusOK, replyNeedsTwoStep, "2fa required", nil)
+				case body.Code == "123456":
+					writeEnvelope(w, http.StatusOK, 0, "SUCCESS", nil)
+				default:
+					writeEnvelope(w, http.StatusOK, -1, msgLoginFailed+": wrong code", nil)
+				}
+			case "/logout":
+				var body map[string]string
+				_ = json.NewDecoder(r.Body).Decode(&body)
+				if body["id"] == "gone" {
+					writeEnvelope(w, http.StatusOK, -1, msgNoSuchAccount, nil)
+					return
+				}
+				writeEnvelope(w, http.StatusOK, 0, "SUCCESS", nil)
+			}
+		}))
+		defer srv.Close()
+
+		c, _ := NewClient(Config{Address: srv.URL})
+		defer c.Close()
+
+		res, err := c.StartLogin(context.Background(), "alice@example.com", "secret")
+		if err != nil || res.Status != LoginStatusNeedsTwoStep || res.LoginID == "" {
+			t.Fatalf("StartLogin = %+v, %v", res, err)
+		}
+		done, err := c.SubmitTwoStepCode(context.Background(), res.LoginID, "123456")
+		if err != nil || done.Status != LoginStatusLoggedIn {
+			t.Fatalf("SubmitTwoStepCode = %+v, %v", done, err)
+		}
+		if _, err := c.SubmitTwoStepCode(context.Background(), res.LoginID, "123456"); !errors.Is(err, ErrLoginSessionNotFound) {
+			t.Fatalf("reused loginID err = %v, want ErrLoginSessionNotFound", err)
+		}
+		if _, err := c.StartLogin(context.Background(), "limit", "p"); !errors.Is(err, ErrAccountLimit) {
+			t.Fatalf("expected ErrAccountLimit, got %v", err)
+		}
+		if _, err := c.StartLogin(context.Background(), "already", "p"); !errors.Is(err, ErrAlreadyLoggedIn) {
+			t.Fatalf("expected ErrAlreadyLoggedIn, got %v", err)
+		}
+		if err := c.LogoutAccount(context.Background(), "acc-1"); err != nil {
+			t.Fatalf("LogoutAccount = %v", err)
+		}
+		if err := c.LogoutAccount(context.Background(), "gone"); !errors.Is(err, ErrAccountNotFound) {
+			t.Fatalf("LogoutAccount(gone) = %v, want ErrAccountNotFound", err)
+		}
+	})
+}
+
+func TestPermitConcurrencyAndPriority(t *testing.T) {
+	// Verify priority semaphore ordering: untagged > low priority > high priority.
+	sem := newSemaphore(1)
+	rel, err := sem.acquire(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	order := make(chan string, 3)
+	spawn := func(ctx context.Context, label string) {
+		go func() {
+			r, err := sem.acquire(ctx)
+			if err == nil {
+				order <- label
+				r()
+			}
+		}()
+	}
+	spawn(WithPriority(context.Background(), 20), "low")
+	time.Sleep(10 * time.Millisecond)
+	spawn(WithPriority(context.Background(), 10), "mid")
+	time.Sleep(10 * time.Millisecond)
+	spawn(context.Background(), "interactive")
+	time.Sleep(10 * time.Millisecond)
+	rel()
+
+	got := []string{<-order, <-order, <-order}
+	want := []string{"interactive", "mid", "low"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("priority order = %v, want %v", got, want)
+		}
+	}
+
+	// Verify /m3u8 holds manifestLimit (1) and never blocks a needed /key
+	// from using the second playback permit.
+	m3u8Entered := make(chan struct{})
+	releaseM3U8 := make(chan struct{})
+	tmplJSON, _, _ := loadFairPlayGolden(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/m3u8":
+			close(m3u8Entered)
+			<-releaseM3U8
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"m3u8": "https://cdn/m.m3u8"})
+		case "/key":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(tmplJSON) + `}`))
+		}
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Verify transport connection cap matches wrapper-lite limits.
+	tt := c.http.Transport.(tokenTransport)
+	tr := tt.next.(*http.Transport)
+	if tr.MaxConnsPerHost != DefaultConnectionLimit || tr.IdleConnTimeout != DefaultIdleConnTimeout {
+		t.Fatalf("transport limits = (%d, %v), want (%d, %v)", tr.MaxConnsPerHost, tr.IdleConnTimeout, DefaultConnectionLimit, DefaultIdleConnTimeout)
+	}
+
+	m3u8Done := make(chan error, 1)
+	go func() {
+		_, err := c.M3U8(context.Background(), "1")
+		m3u8Done <- err
+	}()
+	<-m3u8Entered
+
+	// Needed /key must succeed immediately while /m3u8 holds one playback slot.
+	keyCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if _, err := c.Key(keyCtx, "1", "skd://needed-during-m3u8"); err != nil {
+		t.Fatalf("needed /key was blocked by /m3u8: %v", err)
+	}
+	close(releaseM3U8)
+	if err := <-m3u8Done; err != nil {
+		t.Fatalf("M3U8 failed: %v", err)
+	}
+}
+
+func TestPreparePrefetchParallelDecryptAndOptions(t *testing.T) {
+	tmplJSON, ct, pt := loadFairPlayGolden(t)
+	var keyHits atomic.Int32
+	var gotAuth atomic.Value
+	var sawLogout, sawLicense atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAuth.Store(r.Header.Get("Authorization"))
+		switch r.URL.Path {
+		case "/status":
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{
+				"clientCount": 1, "ready": true, "regions": []string{"us"},
+			})
+		case "/key":
+			keyHits.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(tmplJSON) + `}`))
+		case "/license":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if _, hasDRM := body["drm-type"]; hasDRM {
+				t.Errorf("legacy License unexpectedly sent drm-type: %v", body)
+			}
+			sawLicense.Store(true)
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"license": "lic-legacy"})
+		case "/logout":
+			sawLogout.Store(true)
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{"ok": true})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Exercise WithStaticToken, WithSubpriority, WithHTTPClient, DirStore perms & deterministic LRU pruning.
+	storeDir := filepath.Join(t.TempDir(), "templates")
+	store := NewDirStore(storeDir, 2)
+	c, err := NewClient(
+		Config{Address: srv.URL},
+		WithTemplateStore(store),
+		WithHTTPClient(srv.Client()),
+		WithStaticToken("static-secret"),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	ctx := WithSubpriority(context.Background(), 3)
+	if sub, ok := SubpriorityFromContext(ctx); !ok || sub != 3 {
+		t.Fatalf("SubpriorityFromContext = (%d, %v), want (3, true)", sub, ok)
+	}
+	if !strings.Contains(ErrUnauthorized.Error(), "HTTP 401") {
+		t.Fatalf("unexpected ErrUnauthorized text: %q", ErrUnauthorized.Error())
+	}
+
+	// PrepareKeys deduplicates URIs and warms both memory cache and DirStore.
+	if err := c.PrepareKeys(ctx, "1720704575", []string{PrefetchKeyURI, "skd://u1", "skd://u1", ""}); err != nil {
+		t.Fatalf("PrepareKeys = %v", err)
+	}
+	if keyHits.Load() != 2 {
+		t.Fatalf("PrepareKeys keyHits = %d, want 2", keyHits.Load())
+	}
+	if gotAuth.Load() != "Bearer static-secret" {
+		t.Fatalf("Authorization = %v, want Bearer static-secret", gotAuth.Load())
+	}
+
+	// PrefetchKeys ignores duplicates and hits cache without extra RPCs.
+	c.PrefetchKeys(ctx, "1720704575", []string{"skd://u1", "skd://u2"})
+	if keyHits.Load() != 3 {
+		t.Fatalf("after PrefetchKeys keyHits = %d, want 3", keyHits.Load())
+	}
+
+	// DirStore pruned down to maxEntries=2 and enforced 0700 dir / 0600 files.
+	info, err := os.Stat(storeDir)
+	if err != nil {
+		t.Fatalf("stat storeDir: %v", err)
+	}
+	if info.Mode().Perm() != 0o700 {
+		t.Fatalf("storeDir mode = %o, want 0700", info.Mode().Perm())
+	}
+	entries, err := os.ReadDir(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 2 {
+		t.Fatalf("DirStore entries = %d, want 2 after pruning", len(entries))
+	}
+	for _, e := range entries {
+		fi, err := e.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("store file %s mode = %o, want 0600", e.Name(), fi.Mode().Perm())
+		}
+	}
+
+	// Exercise parallel samplePool path in DecryptFragment (>= 32 samples).
+	const nSamples = 40
+	samples := make([][]byte, nSamples)
+	for i := 0; i < nSamples; i++ {
+		samples[i] = append([]byte(nil), ct...)
+	}
+	sess, err := c.NewDecryptSession(ctx, "1720704575")
+	if err != nil {
+		t.Fatalf("NewDecryptSession = %v", err)
+	}
+	defer sess.Close()
+	out, err := sess.DecryptFragment("skd://u1", samples)
+	if err != nil {
+		t.Fatalf("parallel DecryptFragment = %v", err)
+	}
+	if len(out) != nSamples {
+		t.Fatalf("len(out) = %d, want %d", len(out), nSamples)
+	}
+	for i, s := range out {
+		if !bytes.Equal(s, pt) {
+			t.Fatalf("parallel DecryptFragment sample %d mismatch", i)
+		}
+	}
+
+	// Legacy License and Logout endpoints.
+	lic, err := c.License(ctx, "1720704575", "chg", "skd://u1")
+	if err != nil || lic != "lic-legacy" || !sawLicense.Load() {
+		t.Fatalf("License = (%q, %v), saw=%v", lic, err, sawLicense.Load())
+	}
+	if err := c.Logout(ctx, "us"); err != nil || !sawLogout.Load() {
+		t.Fatalf("Logout = %v, saw=%v", err, sawLogout.Load())
+	}
+
+	// Exercise WithTemplateParser custom parser injection.
+	var customCalls atomic.Int32
+	c2, err := NewClient(
+		Config{Address: srv.URL},
+		WithTemplateParser(func(raw []byte) (SampleDecrypter, error) {
+			customCalls.Add(1)
+			return parseFairPlayTemplate(raw)
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c2.Close()
+	if _, err := c2.Key(ctx, "1720704575", "skd://custom-parser"); err != nil {
+		t.Fatalf("custom parser Key = %v", err)
+	}
+	if customCalls.Load() != 1 {
+		t.Fatalf("custom parser calls = %d, want 1", customCalls.Load())
+	}
+}
