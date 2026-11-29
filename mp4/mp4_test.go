@@ -779,6 +779,178 @@ func TestReadLoudnessAndSoundCheck(t *testing.T) {
 	}
 }
 
+func TestDecryptStreamCENCMixedClearAndEncrypted(t *testing.T) {
+	key := []byte{0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e, 0x2f}
+	kid := []byte{0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00}
+
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(44100, "audio", "und")
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(makeEncryptedAudioEntry("mp4a", "cenc", kid, 8, nil, 0, 0))
+
+	var streamBuf bytes.Buffer
+	if err := init.Encode(&streamBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	const sampleDur = 1024
+	var expected [][]byte
+	var decodeTime uint64
+
+	// Fragment 1: clear (no senc box, no default constant IV).
+	frag1, err := mp4ff.CreateFragment(1, trak.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 6 {
+		plain := make([]byte, 40+i)
+		plain[0] = 0x20
+		for j := 1; j < len(plain); j++ {
+			plain[j] = byte(0x10 + i + j)
+		}
+		expected = append(expected, plain)
+		frag1.AddFullSample(mp4ff.FullSample{
+			Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, sampleDur, uint32(len(plain)), 0),
+			DecodeTime: decodeTime,
+			Data:       bytes.Clone(plain),
+		})
+		decodeTime += sampleDur
+	}
+	if err := frag1.Encode(&streamBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fragment 2: encrypted CENC fragment with per-sample IVs.
+	frag2, err := mp4ff.CreateFragment(2, trak.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	senc2 := mp4ff.CreateSencBox()
+	senc2.SetPerSampleIVSize(8)
+	for i := range 8 {
+		plain := make([]byte, 48+i)
+		plain[0] = 0x20
+		for j := 1; j < len(plain); j++ {
+			plain[j] = byte(0x50 + i + j)
+		}
+		iv := []byte{0, 0, 0, 0, 0, 0, 0, byte(i + 1)}
+		ct := encryptCENCSample(t, key, iv, plain, nil)
+		expected = append(expected, plain)
+		frag2.AddFullSample(mp4ff.FullSample{
+			Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, sampleDur, uint32(len(ct)), 0),
+			DecodeTime: decodeTime,
+			Data:       ct,
+		})
+		if err := senc2.AddSample(mp4ff.SencSample{IV: iv}); err != nil {
+			t.Fatal(err)
+		}
+		decodeTime += sampleDur
+	}
+	frag2.Moof.Traf.AddChild(senc2)
+	if err := frag2.Encode(&streamBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fragment 3: trailing clear fragment.
+	frag3, err := mp4ff.CreateFragment(3, trak.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 4 {
+		plain := make([]byte, 36+i)
+		plain[0] = 0x00
+		for j := 1; j < len(plain); j++ {
+			plain[j] = byte(0x90 + i + j)
+		}
+		expected = append(expected, plain)
+		frag3.AddFullSample(mp4ff.FullSample{
+			Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, sampleDur, uint32(len(plain)), 0),
+			DecodeTime: decodeTime,
+			Data:       bytes.Clone(plain),
+		})
+		decodeTime += sampleDur
+	}
+	if err := frag3.Encode(&streamBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	cencDec, err := NewCENCDecrypter(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyOf := func(_ int, _ bool) (SampleDecrypter, error) { return cencDec, nil }
+
+	for _, tc := range []struct {
+		name string
+		mode OutputMode
+	}{
+		{"passthrough", OutputPassthrough},
+		{"refragment", OutputRefragment},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var out bytes.Buffer
+			if err := DecryptStream(context.Background(), bytes.NewReader(streamBuf.Bytes()), &out, keyOf, StreamOptions{
+				Mode:             tc.mode,
+				FragmentDuration: 200 * time.Millisecond,
+			}); err != nil {
+				t.Fatalf("DecryptStream(%s) = %v", tc.name, err)
+			}
+			decoded, err := mp4ff.DecodeFile(bytes.NewReader(out.Bytes()))
+			if err != nil {
+				t.Fatalf("DecodeFile(%s) = %v", tc.name, err)
+			}
+			idx := 0
+			for _, seg := range decoded.Segments {
+				for _, frag := range seg.Fragments {
+					ss, err := frag.GetFullSamples(decoded.Init.Moov.Mvex.Trex)
+					if err != nil {
+						t.Fatal(err)
+					}
+					for _, s := range ss {
+						if idx >= len(expected) || !bytes.Equal(s.Data, expected[idx]) {
+							t.Fatalf("%s sample %d mismatch", tc.name, idx)
+						}
+						idx++
+					}
+				}
+			}
+			if idx != len(expected) {
+				t.Fatalf("%s got %d samples, want %d", tc.name, idx, len(expected))
+			}
+		})
+	}
+
+	// Malformed senc (fewer IV entries than samples) on an encrypted fragment must still fail.
+	var badBuf bytes.Buffer
+	if err := init.Encode(&badBuf); err != nil {
+		t.Fatal(err)
+	}
+	badFrag, err := mp4ff.CreateFragment(1, trak.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	badSenc := mp4ff.CreateSencBox()
+	badSenc.SetPerSampleIVSize(8)
+	for i := range 2 {
+		badFrag.AddFullSample(mp4ff.FullSample{
+			Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, sampleDur, 32, 0),
+			DecodeTime: uint64(i * sampleDur),
+			Data:       make([]byte, 32),
+		})
+	}
+	if err := badSenc.AddSample(mp4ff.SencSample{IV: []byte{1, 2, 3, 4, 5, 6, 7, 8}}); err != nil {
+		t.Fatal(err)
+	}
+	badFrag.Moof.Traf.AddChild(badSenc)
+	if err := badFrag.Encode(&badBuf); err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []OutputMode{OutputPassthrough, OutputRefragment} {
+		if err := DecryptStream(context.Background(), bytes.NewReader(badBuf.Bytes()), &bytes.Buffer{}, keyOf, StreamOptions{Mode: mode}); err == nil {
+			t.Fatalf("mode %d accepted mismatched senc entry count", mode)
+		}
+	}
+}
+
 func TestRepairALACTerminatorsAndVerifyMP4Layout(t *testing.T) {
 	badPacket := minimalUncompressedALACPacket(false)
 	badMP4 := minimalAudioMP4("alac", badPacket)

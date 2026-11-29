@@ -199,36 +199,41 @@ func (c *Client) SongLyrics(ctx context.Context, mediaUserToken, storefront, id 
 		params.Set("l[script]", script)
 	}
 
-	var lastErr error
-	for _, subPath := range []string{"syllable-lyrics", "lyrics"} {
-		endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs/%s/%s", c.apiBase, storefront, id, subPath)
-		var out struct {
-			Data []struct {
-				Attributes struct {
-					TTMLLocalizations string `json:"ttmlLocalizations"`
-					TTML              string `json:"ttml"`
-					Text              string `json:"text"`
-				} `json:"attributes"`
-			} `json:"data"`
-		}
-		err := c.getWithUserToken(ctx, endpoint, params, mediaUserToken, &out)
-		if err != nil {
-			lastErr = err
-			if IsNotFound(err) {
-				continue
-			}
-			return "", err
-		}
-		if len(out.Data) > 0 {
-			a := out.Data[0].Attributes
-			if doc := firstNonEmpty(a.TTMLLocalizations, a.TTML, a.Text); doc != "" {
-				return doc, nil
-			}
-		}
-		lastErr = ErrNoLyrics
+	doc, err := c.fetchSongLyricsEndpoint(ctx, mediaUserToken, storefront, id, "syllable-lyrics", params)
+	if err == nil {
+		return doc, nil
 	}
-	if lastErr != nil {
-		return "", lastErr
+	if IsNotFound(err) || errors.Is(err, ErrNoLyrics) {
+		fallback, fbErr := c.fetchSongLyricsEndpoint(ctx, mediaUserToken, storefront, id, "lyrics", params)
+		if fbErr == nil {
+			return fallback, nil
+		}
+		if !IsNotFound(fbErr) && !errors.Is(fbErr, ErrNoLyrics) {
+			return "", fbErr
+		}
+	}
+	return "", err
+}
+
+func (c *Client) fetchSongLyricsEndpoint(ctx context.Context, mediaUserToken, storefront, id, subPath string, params url.Values) (string, error) {
+	endpoint := fmt.Sprintf("%s/v1/catalog/%s/songs/%s/%s", c.apiBase, storefront, id, subPath)
+	var out struct {
+		Data []struct {
+			Attributes struct {
+				TTMLLocalizations string `json:"ttmlLocalizations"`
+				TTML              string `json:"ttml"`
+				Text              string `json:"text"`
+			} `json:"attributes"`
+		} `json:"data"`
+	}
+	if err := c.getWithUserToken(ctx, endpoint, params, mediaUserToken, &out); err != nil {
+		return "", err
+	}
+	if len(out.Data) > 0 {
+		a := out.Data[0].Attributes
+		if doc := firstNonEmpty(a.TTMLLocalizations, a.TTML, a.Text); doc != "" {
+			return doc, nil
+		}
 	}
 	return "", ErrNoLyrics
 }

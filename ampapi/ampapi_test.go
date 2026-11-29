@@ -349,6 +349,60 @@ func TestSongLyricsSyllableFallbackAndConfigurableScript(t *testing.T) {
 	}
 }
 
+func TestSongLyricsFallbackErrorHandling(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/catalog/us/songs/1/syllable-lyrics":
+			w.WriteHeader(http.StatusNotFound)
+		case "/v1/catalog/us/songs/1/lyrics":
+			w.WriteHeader(http.StatusForbidden)
+		case "/v1/catalog/us/songs/2/syllable-lyrics":
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		case "/v1/catalog/us/songs/2/lyrics":
+			w.WriteHeader(http.StatusInternalServerError)
+		case "/v1/catalog/us/songs/3/syllable-lyrics":
+			w.WriteHeader(http.StatusNotFound)
+		case "/v1/catalog/us/songs/3/lyrics":
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		case "/v1/catalog/us/songs/4/syllable-lyrics":
+			_, _ = w.Write([]byte(`{"data":[]}`))
+		case "/v1/catalog/us/songs/4/lyrics":
+			w.WriteHeader(http.StatusNotFound)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := NewClient(Config{
+		APIBase:           srv.URL,
+		AllowInsecureHTTP: true,
+		DeveloperTokenProvider: func(context.Context, bool) (string, time.Time, error) {
+			return makeTestJWT("WebPlayKid", time.Now().Add(6*time.Hour)), time.Time{}, nil
+		},
+	})
+
+	// 404 on syllable-lyrics + 403 on lyrics -> return 403 (token rejected), not 404.
+	if _, err := c.SongLyrics(context.Background(), "mut", "us", "1", LyricsOptions{}); !IsUserTokenRejected(err) || IsNotFound(err) {
+		t.Fatalf("404->403 err = %v, want token-rejected 403", err)
+	}
+
+	// Empty on syllable-lyrics + 500 on lyrics -> return 500, not ErrNoLyrics.
+	if _, err := c.SongLyrics(context.Background(), "mut", "us", "2", LyricsOptions{}); err == nil || errors.Is(err, ErrNoLyrics) {
+		t.Fatalf("empty->500 err = %v, want 500 error", err)
+	}
+
+	// 404 on syllable-lyrics + empty on lyrics -> preserve original 404.
+	if _, err := c.SongLyrics(context.Background(), "mut", "us", "3", LyricsOptions{}); !IsNotFound(err) {
+		t.Fatalf("404->empty err = %v, want original 404", err)
+	}
+
+	// Empty on syllable-lyrics + 404 on lyrics -> preserve original ErrNoLyrics.
+	if _, err := c.SongLyrics(context.Background(), "mut", "us", "4", LyricsOptions{}); !errors.Is(err, ErrNoLyrics) {
+		t.Fatalf("empty->404 err = %v, want original ErrNoLyrics", err)
+	}
+}
+
 func TestSongsBatchChunkingCatalogAndMotionArtwork(t *testing.T) {
 	var batchCounts []int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

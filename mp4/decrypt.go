@@ -349,12 +349,14 @@ func decryptStreamPassthrough(
 		for i := range full {
 			sampleData[i] = full[i].Data
 		}
-		encs, err := extractFragmentEncryption(frag.Moof, len(full), encInfo)
+		encs, encrypted, err := extractFragmentEncryption(frag.Moof, len(full), encInfo)
 		if err != nil {
 			return fmt.Errorf("mp4: fragment %d encryption metadata: %w", fragCount, err)
 		}
-		if err := state.decryptBatch(desc, sampleData, encs); err != nil {
-			return err
+		if encrypted {
+			if err := state.decryptBatch(desc, sampleData, encs); err != nil {
+				return err
+			}
 		}
 		if err := EncodeDecryptedFragment(bw, fragCount, frag, sampleData); err != nil {
 			return err
@@ -489,14 +491,25 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 	if traf.Tfhd.HasSampleDescriptionIndex() {
 		desc = int(traf.Tfhd.SampleDescriptionIndex)
 	}
-	if _, err := f.state.decrypterFor(desc); err != nil {
-		return err
-	}
 	var senc *mp4ff.SencBox
-	if traf.Senc != nil && len(traf.Senc.IVs) > 0 {
+	hasSenc := traf.Senc != nil && (f.encInfo.Scheme == "cenc" || len(traf.Senc.IVs) > 0)
+	if hasSenc {
 		senc = traf.Senc
+		totalSamples := 0
+		for _, trun := range traf.Truns {
+			totalSamples += int(trun.SampleCount())
+		}
+		if len(senc.IVs) != totalSamples {
+			return fmt.Errorf("mp4: senc has %d entries for %d samples", len(senc.IVs), totalSamples)
+		}
 	}
-	useDefaultIV := senc == nil && f.encInfo.Scheme == "cenc" && len(f.encInfo.DefaultConstantIV) > 0
+	useDefaultIV := !hasSenc && f.encInfo.Scheme == "cenc" && len(f.encInfo.DefaultConstantIV) > 0
+	encrypted := f.encInfo.Scheme != "cenc" || hasSenc || useDefaultIV
+	if encrypted {
+		if _, err := f.state.decrypterFor(desc); err != nil {
+			return err
+		}
+	}
 
 	var t uint64
 	if traf.Tfdt != nil {
@@ -540,6 +553,9 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 					return errors.New("mp4: more samples than senc IV entries")
 				}
 				e := SampleEncryption{IV: senc.IVs[sampleIdx]}
+				if len(e.IV) == 0 && len(f.encInfo.DefaultConstantIV) > 0 {
+					e.IV = f.encInfo.DefaultConstantIV
+				}
 				if len(senc.SubSamples) > sampleIdx {
 					e.SubSamples = senc.SubSamples[sampleIdx]
 				}
@@ -551,7 +567,7 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 			t += uint64(s.Dur)
 			batchDur += uint64(s.Dur)
 			if batchDur >= f.every {
-				if err := f.emit(desc, batch, encs); err != nil {
+				if err := f.emit(desc, batch, encs, encrypted); err != nil {
 					return err
 				}
 				batch, encs, batchDur = batch[:0], encs[:0], 0
@@ -559,7 +575,7 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 		}
 	}
 	if len(batch) > 0 {
-		if err := f.emit(desc, batch, encs); err != nil {
+		if err := f.emit(desc, batch, encs, encrypted); err != nil {
 			return err
 		}
 	}
@@ -567,16 +583,18 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 	return err
 }
 
-func (f *refragmenter) emit(desc int, samples []mp4ff.FullSample, encs []SampleEncryption) error {
+func (f *refragmenter) emit(desc int, samples []mp4ff.FullSample, encs []SampleEncryption, encrypted bool) error {
 	if err := f.ctx.Err(); err != nil {
 		return err
 	}
-	data := make([][]byte, len(samples))
-	for i := range samples {
-		data[i] = samples[i].Data
-	}
-	if err := f.state.decryptBatch(desc, data, encs); err != nil {
-		return err
+	if encrypted {
+		data := make([][]byte, len(samples))
+		for i := range samples {
+			data[i] = samples[i].Data
+		}
+		if err := f.state.decryptBatch(desc, data, encs); err != nil {
+			return err
+		}
 	}
 	f.seq++
 	frag, err := mp4ff.CreateFragment(f.seq, f.trackID)
@@ -685,19 +703,25 @@ func parseMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
 	return nil
 }
 
-func extractFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo InitEncryption) ([]SampleEncryption, error) {
+func extractFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo InitEncryption) ([]SampleEncryption, bool, error) {
 	if moof == nil || sampleCount == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 	var encs []SampleEncryption
 	sawSenc := false
 	for _, traf := range moof.Trafs {
-		if traf.Senc == nil || len(traf.Senc.IVs) == 0 {
+		if traf.Senc == nil {
+			continue
+		}
+		if len(traf.Senc.IVs) == 0 && encInfo.Scheme != "cenc" {
 			continue
 		}
 		sawSenc = true
 		for i, iv := range traf.Senc.IVs {
 			e := SampleEncryption{IV: iv}
+			if len(e.IV) == 0 && len(encInfo.DefaultConstantIV) > 0 {
+				e.IV = encInfo.DefaultConstantIV
+			}
 			if len(traf.Senc.SubSamples) > i {
 				e.SubSamples = traf.Senc.SubSamples[i]
 			}
@@ -706,18 +730,22 @@ func extractFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo Ini
 	}
 	if sawSenc {
 		if len(encs) != sampleCount {
-			return nil, fmt.Errorf("senc has %d entries for %d samples", len(encs), sampleCount)
+			return nil, false, fmt.Errorf("senc has %d entries for %d samples", len(encs), sampleCount)
 		}
-		return encs, nil
+		return encs, true, nil
 	}
-	if encInfo.Scheme == "cenc" && len(encInfo.DefaultConstantIV) > 0 {
-		encs = make([]SampleEncryption, sampleCount)
-		for i := range encs {
-			encs[i] = SampleEncryption{IV: encInfo.DefaultConstantIV}
+	if encInfo.Scheme == "cenc" {
+		if len(encInfo.DefaultConstantIV) > 0 {
+			encs = make([]SampleEncryption, sampleCount)
+			for i := range encs {
+				encs[i] = SampleEncryption{IV: encInfo.DefaultConstantIV}
+			}
+			return encs, true, nil
 		}
-		return encs, nil
+		// Clear / unencrypted fragment in a mixed CENC stream: pass through untouched.
+		return nil, false, nil
 	}
-	return nil, nil
+	return nil, true, nil
 }
 
 func boxHeaderBytes(hdr mp4ff.BoxHeader) []byte {
