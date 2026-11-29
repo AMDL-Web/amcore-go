@@ -31,6 +31,83 @@ type SampleLocation struct {
 	Size   int
 }
 
+// BoxRange describes the byte boundaries of a top-level MP4 box: Start is the
+// box header offset, Body is the payload start offset, and End is the
+// exclusive end offset.
+type BoxRange struct {
+	Start int64
+	Body  int64
+	End   int64
+}
+
+// SoundTrackInfo describes one audio track discovered in an MP4 moov box.
+type SoundTrackInfo struct {
+	Format  string
+	ALAC    *ALACParams
+	Samples []SampleLocation
+}
+
+// MP4Layout summarizes the top-level moov/mdat layout and audio tracks of an
+// MP4/M4A container.
+type MP4Layout struct {
+	Moov   BoxRange
+	Mdats  []BoxRange
+	Tracks []SoundTrackInfo
+}
+
+// InspectMP4Layout parses top-level boxes and every audio track's sample table
+// (and ALAC magic cookie when present) from r of total byte length size.
+func InspectMP4Layout(r io.ReaderAt, size int64) (MP4Layout, error) {
+	moov, mdats, err := topLevelBoxes(r, size)
+	if err != nil {
+		return MP4Layout{}, err
+	}
+	moovBytes := make([]byte, moov.end-moov.start)
+	if _, err := r.ReadAt(moovBytes, moov.start); err != nil {
+		return MP4Layout{}, fmt.Errorf("mp4: read moov box: %w", err)
+	}
+	tracks, err := findSoundTracks(moovBytes)
+	if err != nil {
+		return MP4Layout{}, err
+	}
+	out := MP4Layout{
+		Moov:  BoxRange{Start: moov.start, Body: moov.body, End: moov.end},
+		Mdats: make([]BoxRange, len(mdats)),
+	}
+	for i, m := range mdats {
+		out.Mdats[i] = BoxRange{Start: m.start, Body: m.body, End: m.end}
+	}
+	for _, tr := range tracks {
+		locs, err := readSampleLocations(moovBytes, tr.stbl)
+		if err != nil {
+			return MP4Layout{}, fmt.Errorf("mp4: %s sample table: %w", tr.format, err)
+		}
+		info := SoundTrackInfo{Format: tr.format, Samples: locs}
+		if tr.format == "alac" {
+			params, err := extractALACParams(moovBytes, tr.entry)
+			if err != nil {
+				return MP4Layout{}, err
+			}
+			info.ALAC = &params
+		}
+		out.Tracks = append(out.Tracks, info)
+	}
+	return out, nil
+}
+
+// FindALACBodyEndBit parses packet according to params and returns the bit
+// offset immediately after the last channel element, or -1 if packet does not
+// parse as valid ALAC.
+func FindALACBodyEndBit(packet []byte, params ALACParams) int {
+	return findALACBodyEndBit(packet, &params)
+}
+
+// HasALACEndTag reports whether an ALAC TYPE_END element (0b111) starts at
+// bodyEndBit in packet.
+func HasALACEndTag(packet []byte, bodyEndBit int) bool {
+	return alacEndTagAt(packet, bodyEndBit)
+}
+
 type alacBitReader struct {
 	buf []byte
 	pos int
@@ -194,11 +271,11 @@ func VerifyMP4Layout(ctx context.Context, r io.ReaderAt, size int64) error {
 			return fmt.Errorf("mp4: %s sample table: %w", track.format, err)
 		}
 		if listed == 0 || len(locs) != listed {
-			return fmt.Errorf("mp4: %s sample table lists %d samples but chunks place %d", track.format, listed, len(locs))
+			return fmt.Errorf("mp4: %s sample table lists %d samples but its chunks place %d", track.format, listed, len(locs))
 		}
 		for i, loc := range locs {
 			if !insideBox(mdats, loc) {
-				return fmt.Errorf("mp4: %s sample %d of %d (offset %d, %d bytes) lies outside mdat; file is truncated or mis-offset",
+				return fmt.Errorf("mp4: %s sample %d of %d (offset %d, %d bytes) lies outside the media data; the file is truncated or mis-offset",
 					track.format, i+1, len(locs), loc.Offset, loc.Size)
 			}
 		}
@@ -760,14 +837,14 @@ func topLevelBoxes(r io.ReaderAt, size int64) (boxRange, []boxRange, error) {
 		switch boxSize {
 		case 1:
 			if size-pos < 16 {
-				return moov, nil, fmt.Errorf("mp4: box %q at %d is truncated", typ, pos)
+				return moov, nil, fmt.Errorf("mp4: box %q at %d is cut short", typ, pos)
 			}
 			if _, err := r.ReadAt(header[8:16], pos+8); err != nil {
 				return moov, nil, fmt.Errorf("mp4: read box header at %d: %w", pos, err)
 			}
 			large := binary.BigEndian.Uint64(header[8:16])
 			if large > uint64(size) {
-				return moov, nil, fmt.Errorf("mp4: box %q at %d runs past end of file", typ, pos)
+				return moov, nil, fmt.Errorf("mp4: box %q at %d runs past the end of the file", typ, pos)
 			}
 			boxSize, headerSize = int64(large), 16
 		case 0:
@@ -777,7 +854,7 @@ func topLevelBoxes(r io.ReaderAt, size int64) (boxRange, []boxRange, error) {
 			return moov, nil, fmt.Errorf("mp4: box %q at %d has invalid size %d", typ, pos, boxSize)
 		}
 		if boxSize > size-pos {
-			return moov, nil, fmt.Errorf("mp4: box %q at %d runs past end of file", typ, pos)
+			return moov, nil, fmt.Errorf("mp4: box %q at %d runs past the end of the file", typ, pos)
 		}
 		box := boxRange{start: pos, body: pos + headerSize, end: pos + boxSize}
 		switch typ {

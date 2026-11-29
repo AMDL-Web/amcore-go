@@ -503,6 +503,85 @@ func TestDecryptStreamCENCFullAndSubsample(t *testing.T) {
 	}
 }
 
+// TestDecryptStreamCENCWithSaioNonZeroMoofOffset guards against regressions
+// where ParseReadSenc used moofStartPos=0 instead of moof.StartPos, causing
+// saio relative-offset validation to fail on real CENC files in passthrough mode.
+func TestDecryptStreamCENCWithSaioNonZeroMoofOffset(t *testing.T) {
+	key := []byte("0123456789abcdef")
+	iv := []byte("12345678")
+	kid := mp4ff.UUID([]byte("fedcba9876543210"))
+
+	init := mp4ff.CreateEmptyInit()
+	trak := init.AddEmptyTrack(44100, "audio", "und")
+	trak.Mdia.Minf.Stbl.Stsd.AddChild(mp4ff.NewAudioSampleEntryBox("mp4a"))
+	ipd, err := mp4ff.InitProtect(init, key, iv, "cenc", kid, nil)
+	if err != nil {
+		t.Fatalf("InitProtect: %v", err)
+	}
+
+	frag, err := mp4ff.CreateFragment(1, trak.Tkhd.TrackID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var expected [][]byte
+	for i := range 8 {
+		plain := bytes.Repeat([]byte{byte(0x20 + i)}, 48)
+		expected = append(expected, bytes.Clone(plain))
+		frag.AddFullSample(mp4ff.FullSample{
+			Sample:     mp4ff.NewSample(mp4ff.SyncSampleFlags, 1024, uint32(len(plain)), 0),
+			DecodeTime: uint64(i * 1024),
+			Data:       plain,
+		})
+	}
+	if _, err := mp4ff.EncryptFragment(frag, key, iv, ipd); err != nil {
+		t.Fatalf("EncryptFragment: %v", err)
+	}
+
+	var encBuf bytes.Buffer
+	if err := init.Encode(&encBuf); err != nil {
+		t.Fatal(err)
+	}
+	if err := frag.Encode(&encBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	dec, err := NewCENCDecrypter(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, mode := range []OutputMode{OutputPassthrough, OutputRefragment} {
+		var out bytes.Buffer
+		if err := DecryptStream(context.Background(), bytes.NewReader(encBuf.Bytes()), &out,
+			func(int, bool) (SampleDecrypter, error) { return dec, nil },
+			StreamOptions{Mode: mode},
+		); err != nil {
+			t.Fatalf("DecryptStream(mode=%d) with saio+senc failed: %v", mode, err)
+		}
+		decoded, err := mp4ff.DecodeFile(bytes.NewReader(out.Bytes()))
+		if err != nil {
+			t.Fatalf("DecodeFile(mode=%d): %v", mode, err)
+		}
+		idx := 0
+		for _, seg := range decoded.Segments {
+			for _, f := range seg.Fragments {
+				ss, err := f.GetFullSamples(decoded.Init.Moov.Mvex.Trex)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, s := range ss {
+					if !bytes.Equal(s.Data, expected[idx]) {
+						t.Fatalf("mode %d sample %d mismatch", mode, idx)
+					}
+					idx++
+				}
+			}
+		}
+		if idx != len(expected) {
+			t.Fatalf("mode %d decoded %d samples, want %d", mode, idx, len(expected))
+		}
+	}
+}
+
 func TestPlausibilityAndWrongKeyRetry(t *testing.T) {
 	// Unit checks for PlausibleALAC / PlausibleAAC / PlausibilityChecker.
 	if !PlausibleALAC([]byte{0x20, 0x00, 0x00, 0xff}) {

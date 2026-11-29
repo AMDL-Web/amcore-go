@@ -677,7 +677,7 @@ func parseMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
 	}
 	for _, traf := range moof.Trafs {
 		if ok, parsed := traf.ContainsSencBox(); ok && !parsed {
-			if err := traf.ParseReadSenc(encInfo.DefaultPerSampleIVSize, 0); err != nil {
+			if err := traf.ParseReadSenc(encInfo.DefaultPerSampleIVSize, moof.StartPos); err != nil {
 				return fmt.Errorf("mp4: parse senc: %w", err)
 			}
 		}
