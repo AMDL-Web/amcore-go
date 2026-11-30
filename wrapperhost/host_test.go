@@ -368,6 +368,7 @@ func TestLocalWrapperWaitsForAccountsReady(t *testing.T) {
 	oldOS, oldArch := localGOOS, localGOARCH
 	localGOOS, localGOARCH = "darwin", "arm64"
 	defer func() { localGOOS, localGOARCH = oldOS, oldArch }()
+
 	t.Setenv("WRAPPERHOST_FAKE_VZ", "1")
 	t.Setenv("WRAPPERHOST_FAKE_VZ_WARMUP", "3")
 	root := t.TempDir()
