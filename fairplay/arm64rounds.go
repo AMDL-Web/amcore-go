@@ -7,37 +7,81 @@ package fairplay
 
 import "unsafe"
 
-// The load/store helpers drop Go's bounds checks: every index is either a
-// compile-time constant inside the captured frame/ctx, or an address the lifted
-// instruction computed from a base register the runtime already proved to be in
-// range, and the widths match the original ldrb/ldrh/ldr/strb/strh/str encodings
-// (so the word accesses are aligned exactly as the machine instructions were).
-func ld1(b []byte, i uint64) uint64 {
-	return uint64(*(*byte)(unsafe.Add(unsafe.Pointer(&b[0]), i)))
+// frame and ctx are addressed through a base pointer taken once per block, so the
+// compiler keeps it in a register; the per-access bounds check it replaces was
+// 80% of the runtime. The widths match the original ldrb/ldrh/ldr/strb/strh/str
+// encodings, so the word accesses are aligned exactly as the machine
+// instructions were.
+func ld1(p unsafe.Pointer, i uint64) uint64 { return uint64(*(*byte)(unsafe.Add(p, i))) }
+func ld2(p unsafe.Pointer, i uint64) uint64 {
+	q := unsafe.Add(p, i)
+	return uint64(*(*byte)(q)) | uint64(*(*byte)(unsafe.Add(q, 1)))<<8
 }
-func ld2(b []byte, i uint64) uint64 {
-	p := unsafe.Add(unsafe.Pointer(&b[0]), i)
-	return uint64(*(*byte)(p)) | uint64(*(*byte)(unsafe.Add(p, 1)))<<8
+func ld4(p unsafe.Pointer, i uint64) uint64 { return uint64(*(*uint32)(unsafe.Add(p, i))) }
+func ld8(p unsafe.Pointer, i uint64) uint64 { return *(*uint64)(unsafe.Add(p, i)) }
+func st1(p unsafe.Pointer, i, v uint64)     { *(*byte)(unsafe.Add(p, i)) = byte(v) }
+func st2(p unsafe.Pointer, i, v uint64) {
+	q := unsafe.Add(p, i)
+	*(*byte)(q) = byte(v)
+	*(*byte)(unsafe.Add(q, 1)) = byte(v >> 8)
 }
-func ld4(b []byte, i uint64) uint64 {
-	return uint64(*(*uint32)(unsafe.Add(unsafe.Pointer(&b[0]), i)))
+func st4(p unsafe.Pointer, i, v uint64) { *(*uint32)(unsafe.Add(p, i)) = uint32(v) }
+func st8(p unsafe.Pointer, i, v uint64) { *(*uint64)(unsafe.Add(p, i)) = v }
+
+// The 16-byte block buffer is the caller's sample, whose length is not a power of
+// two, so its accesses keep one bounds comparison against the hoisted length: an
+// index the lifted code computed from a malformed template reads or writes
+// nothing instead of escaping the slice.
+func bld1(p unsafe.Pointer, n, i uint64) uint64 {
+	if i+1 > n {
+		return 0
+	}
+	return uint64(*(*byte)(unsafe.Add(p, i)))
 }
-func ld8(b []byte, i uint64) uint64 {
-	return *(*uint64)(unsafe.Add(unsafe.Pointer(&b[0]), i))
+func bld2(p unsafe.Pointer, n, i uint64) uint64 {
+	if i+2 > n {
+		return 0
+	}
+	q := unsafe.Add(p, i)
+	return uint64(*(*byte)(q)) | uint64(*(*byte)(unsafe.Add(q, 1)))<<8
 }
-func st1(b []byte, i, v uint64) {
-	*(*byte)(unsafe.Add(unsafe.Pointer(&b[0]), i)) = byte(v)
+func bld4(p unsafe.Pointer, n, i uint64) uint64 {
+	if i+4 > n {
+		return 0
+	}
+	return uint64(*(*uint32)(unsafe.Add(p, i)))
 }
-func st2(b []byte, i, v uint64) {
-	p := unsafe.Add(unsafe.Pointer(&b[0]), i)
-	*(*byte)(p) = byte(v)
-	*(*byte)(unsafe.Add(p, 1)) = byte(v >> 8)
+func bld8(p unsafe.Pointer, n, i uint64) uint64 {
+	if i+8 > n {
+		return 0
+	}
+	return *(*uint64)(unsafe.Add(p, i))
 }
-func st4(b []byte, i, v uint64) {
-	*(*uint32)(unsafe.Add(unsafe.Pointer(&b[0]), i)) = uint32(v)
+func bst1(p unsafe.Pointer, n, i, v uint64) {
+	if i+1 > n {
+		return
+	}
+	*(*byte)(unsafe.Add(p, i)) = byte(v)
 }
-func st8(b []byte, i, v uint64) {
-	*(*uint64)(unsafe.Add(unsafe.Pointer(&b[0]), i)) = v
+func bst2(p unsafe.Pointer, n, i, v uint64) {
+	if i+2 > n {
+		return
+	}
+	q := unsafe.Add(p, i)
+	*(*byte)(q) = byte(v)
+	*(*byte)(unsafe.Add(q, 1)) = byte(v >> 8)
+}
+func bst4(p unsafe.Pointer, n, i, v uint64) {
+	if i+4 > n {
+		return
+	}
+	*(*uint32)(unsafe.Add(p, i)) = uint32(v)
+}
+func bst8(p unsafe.Pointer, n, i, v uint64) {
+	if i+8 > n {
+		return
+	}
+	*(*uint64)(unsafe.Add(p, i)) = v
 }
 
 func b2i(v bool) uint64 {
@@ -105,6 +149,11 @@ func setFlagsAnd(a, b uint64, invert bool, w32 int) (n, z, c, v bool) {
 // template (frame, ctx, base addresses), the block buffer and the registers,
 // which carry state from block to block exactly as the runtime's own loop does.
 func arm64Block(m *arm64Mem) {
+    framePtr := unsafe.Pointer(&m.frame[0])
+    ctxPtr := unsafe.Pointer(&m.ctx[0])
+    blkPtr, blkMax := unsafe.Pointer(&m.blk[0]), uint64(len(m.blk))
+    frameBase, ctxBase := m.frameBase, m.ctxBase
+    _, _ = ctxPtr, ctxBase
     x0, x1, x2, x3, x4, x5, x6, x7 := m.x[0], m.x[1], m.x[2], m.x[3], m.x[4], m.x[5], m.x[6], m.x[7]
     x8, x9, x10, x11, x12, x13, x14, x15 := m.x[8], m.x[9], m.x[10], m.x[11], m.x[12], m.x[13], m.x[14], m.x[15]
     x16, x17, x18, x19, x20, x21, x22, x23 := m.x[16], m.x[17], m.x[18], m.x[19], m.x[20], m.x[21], m.x[22], m.x[23]
@@ -121,513 +170,513 @@ func arm64Block(m *arm64Mem) {
     x9 = ((x9 + x8)) // add w9, w9, w8
     x8 = ((x10 & ((x8) << 1))) // and w8, w10, w8, lsl #1
     x26 = ((x9 - x8)) // sub w26, w9, w8
-    x8 = ld8(m.frame, 0x23d0) // ldr x8, [sp, #0x23d0]
+    x8 = ld8(framePtr, 0x23d0) // ldr x8, [sp, #0x23d0]
     x9 = ((x11 + 0x5d6)) // add w9, w11, #0x5d6
     x10 = ((x12 + 0x5d5)) // add w10, w12, #0x5d5
-    x9 = ((x9 ^ x10)) // eor w9, w9, w10
-    st8(m.frame, 0x2750, x9) // str x9, [sp, #0x2750]
-    x9 = ld8(m.frame, 0x2018) // ldr x9, [sp, #0x2018]
-    x8 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x8))) // ldrb w8, [x13, x8]
+    x9 = ((x9 ^ x10)) & 0xffffffff // eor w9, w9, w10
+    st8(framePtr, 0x2750, x9) // str x9, [sp, #0x2750]
+    x9 = ld8(framePtr, 0x2018) // ldr x9, [sp, #0x2018]
+    x8 = (ld1(framePtr, x13 - frameBase + 0 + x8)) // ldrb w8, [x13, x8]
     x10 = (0xc8) // mov w10, #0xc8
     x11 = (0x1ca) // mov w11, #0x1ca
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x8 = ((x8 ^ x15)) // eor w8, w8, w15
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x5 = ((x8 - x10)) // sub w5, w8, w10
-    x8 = ld8(m.frame, 0x23e0) // ldr x8, [sp, #0x23e0]
+    x8 = ld8(framePtr, 0x23e0) // ldr x8, [sp, #0x23e0]
     x9 = ((x9 ^ x15)) // eor w9, w9, w15
     x10 = ((x11 & ((x9) << 1))) // and w10, w11, w9, lsl #1
     x6 = ((x9 - x10)) // sub w6, w9, w10
-    x9 = ld8(m.frame, 0x1fe8) // ldr x9, [sp, #0x1fe8]
-    x8 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x8))) // ldrb w8, [x13, x8]
+    x9 = ld8(framePtr, 0x1fe8) // ldr x9, [sp, #0x1fe8]
+    x8 = (ld1(framePtr, x13 - frameBase + 0 + x8)) // ldrb w8, [x13, x8]
     x10 = 0xb1feb5 // movk w10, #0xb1, lsl #16
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x8 = ((x8 ^ x15)) // eor w8, w8, w15
     x12 = (0xba) // mov w12, #0xba
     x10 = ((x10 + x8)) // add w10, w10, w8
     x8 = ((x12 & ((x8) << 1))) // and w8, w12, w8, lsl #1
-    x8 = ((x10 - x8)) // sub w8, w10, w8
-    st4(m.frame, 0x2740, x8) // str w8, [sp, #0x2740]
+    x8 = ((x10 - x8)) & 0xffffffff // sub w8, w10, w8
+    st4(framePtr, 0x2740, x8) // str w8, [sp, #0x2740]
     x8 = ((x9 ^ x15)) // eor w8, w9, w15
-    x9 = ld8(m.frame, 0x2020) // ldr x9, [sp, #0x2020]
+    x9 = ld8(framePtr, 0x2020) // ldr x9, [sp, #0x2020]
     x10 = (0x10a) // mov w10, #0x10a
     x12 = 0x5e562f85 // movk w12, #0x5e56, lsl #16
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x12)) // add w8, w8, w12
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2598, x8) // str w8, [sp, #0x2598]
-    x8 = ld8(m.frame, 0x2378) // ldr x8, [sp, #0x2378]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2598, x8) // str w8, [sp, #0x2598]
+    x8 = ld8(framePtr, 0x2378) // ldr x8, [sp, #0x2378]
     x9 = ((x9 ^ x15)) // eor w9, w9, w15
     x10 = (0x46) // mov w10, #0x46
     x10 = ((x10 & ((x9) << 1))) // and w10, w10, w9, lsl #1
     x28 = ((x9 - x10)) // sub w28, w9, w10
-    x9 = ld8(m.frame, 0x1ff0) // ldr x9, [sp, #0x1ff0]
-    x8 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x8))) // ldrb w8, [x13, x8]
+    x9 = ld8(framePtr, 0x1ff0) // ldr x9, [sp, #0x1ff0]
+    x8 = (ld1(framePtr, x13 - frameBase + 0 + x8)) // ldrb w8, [x13, x8]
     x10 = (0x8a) // mov w10, #0x8a
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x8 = ((x8 ^ x15)) // eor w8, w8, w15
     x12 = 0x5579c45 // movk w12, #0x557, lsl #16
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x12)) // add w8, w8, w12
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x25b8, x8) // str w8, [sp, #0x25b8]
-    x8 = ld8(m.frame, 0x2000) // ldr x8, [sp, #0x2000]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x25b8, x8) // str w8, [sp, #0x25b8]
+    x8 = ld8(framePtr, 0x2000) // ldr x8, [sp, #0x2000]
     x9 = ((x9 ^ x15)) // eor w9, w9, w15
     x10 = (0x152) // mov w10, #0x152
     x10 = ((x10 & ((x9) << 1))) // and w10, w10, w9, lsl #1
-    x9 = ((x9 - x10)) // sub w9, w9, w10
-    st4(m.frame, 0x25f8, x9) // str w9, [sp, #0x25f8]
-    x9 = ld8(m.frame, 0x23c0) // ldr x9, [sp, #0x23c0]
-    x8 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x8))) // ldrb w8, [x13, x8]
+    x9 = ((x9 - x10)) & 0xffffffff // sub w9, w9, w10
+    st4(framePtr, 0x25f8, x9) // str w9, [sp, #0x25f8]
+    x9 = ld8(framePtr, 0x23c0) // ldr x9, [sp, #0x23c0]
+    x8 = (ld1(framePtr, x13 - frameBase + 0 + x8)) // ldrb w8, [x13, x8]
     x10 = (0xa0) // mov w10, #0xa0
     x0 = (x0 & 0xffff) | 0x403c0000 // movk w0, #0x403c, lsl #16
-    x12 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w12, [x13, x9]
+    x12 = (ld1(framePtr, x13 - frameBase + 0 + x9)) & 0xffffffff // ldrb w12, [x13, x9]
     x8 = ((x8 ^ x15)) // eor w8, w8, w15
     x9 = 0x673a3a // movk w9, #0x67, lsl #16
     x9 = ((x9 + x8)) // add w9, w9, w8
     x8 = ((x10 & ((x8) << 1))) // and w8, w10, w8, lsl #1
-    x8 = ((x9 - x8)) // sub w8, w9, w8
-    st4(m.frame, 0x2748, x8) // str w8, [sp, #0x2748]
-    x8 = ld8(m.frame, 0x1ff8) // ldr x8, [sp, #0x1ff8]
+    x8 = ((x9 - x8)) & 0xffffffff // sub w8, w9, w8
+    st4(framePtr, 0x2748, x8) // str w8, [sp, #0x2748]
+    x8 = ld8(framePtr, 0x1ff8) // ldr x8, [sp, #0x1ff8]
     x9 = (0x17c) // mov w9, #0x17c
     x10 = 0x5b93cdbe // movk w10, #0x5b93, lsl #16
-    x16 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x8))) // ldrb w16, [x13, x8]
+    x16 = (ld1(framePtr, x13 - frameBase + 0 + x8)) & 0xffffffff // ldrb w16, [x13, x8]
     x8 = ((x12 ^ x15)) // eor w8, w12, w15
     x9 = ((x9 & ((x8) << 1))) // and w9, w9, w8, lsl #1
     x8 = ((x8 + x10)) // add w8, w8, w10
-    st4(m.frame, 0x2638, x12) // str w12, [sp, #0x2638]
-    x8 = ((x8 - x9)) // sub w8, w8, w9
-    st4(m.frame, 0x2608, x8) // str w8, [sp, #0x2608]
-    x8 = ld8(m.frame, 0x1fd0) // ldr x8, [sp, #0x1fd0]
+    st4(framePtr, 0x2638, x12) // str w12, [sp, #0x2638]
+    x8 = ((x8 - x9)) & 0xffffffff // sub w8, w8, w9
+    st4(framePtr, 0x2608, x8) // str w8, [sp, #0x2608]
+    x8 = ld8(framePtr, 0x1fd0) // ldr x8, [sp, #0x1fd0]
     x9 = ((x16 ^ x15)) // eor w9, w16, w15
     x10 = (0xdc) // mov w10, #0xdc
     x12 = 0x16bafa6e // movk w12, #0x16ba, lsl #16
     x10 = ((x10 & ((x9) << 1))) // and w10, w10, w9, lsl #1
     x9 = ((x9 + x12)) // add w9, w9, w12
-    x9 = ((x9 - x10)) // sub w9, w9, w10
-    st4(m.frame, 0x2628, x9) // str w9, [sp, #0x2628]
-    x9 = ld8(m.frame, 0x2338) // ldr x9, [sp, #0x2338]
-    x8 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x8))) // ldrb w8, [x13, x8]
+    x9 = ((x9 - x10)) & 0xffffffff // sub w9, w9, w10
+    st4(framePtr, 0x2628, x9) // str w9, [sp, #0x2628]
+    x9 = ld8(framePtr, 0x2338) // ldr x9, [sp, #0x2338]
+    x8 = (ld1(framePtr, x13 - frameBase + 0 + x8)) // ldrb w8, [x13, x8]
     x10 = (0x5e) // mov w10, #0x5e
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x8 = ((x8 ^ x15)) // eor w8, w8, w15
     x12 = 0x5527592f // movk w12, #0x5527, lsl #16
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x12)) // add w8, w8, w12
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2590, x8) // str w8, [sp, #0x2590]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2590, x8) // str w8, [sp, #0x2590]
     x8 = ((x9 ^ x15)) // eor w8, w9, w15
-    x9 = ld8(m.frame, 0x23e8) // ldr x9, [sp, #0x23e8]
+    x9 = ld8(framePtr, 0x23e8) // ldr x9, [sp, #0x23e8]
     x10 = (0x16e) // mov w10, #0x16e
     x12 = 0x202f4eb7 // movk w12, #0x202f, lsl #16
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x12)) // add w8, w8, w12
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2588, x8) // str w8, [sp, #0x2588]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2588, x8) // str w8, [sp, #0x2588]
     x8 = ((x9 ^ x15)) // eor w8, w9, w15
-    x9 = ld8(m.frame, 0x1fb0) // ldr x9, [sp, #0x1fb0]
+    x9 = ld8(framePtr, 0x1fb0) // ldr x9, [sp, #0x1fb0]
     x10 = 0x8a7064 // movk w10, #0x8a, lsl #16
     x12 = (0x14c) // mov w12, #0x14c
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x10 = ((x8 + x10)) // add w10, w8, w10
     x8 = ((x12 & ((x8) << 1))) // and w8, w12, w8, lsl #1
-    st4(m.frame, 0x2630, x16) // str w16, [sp, #0x2630]
+    st4(framePtr, 0x2630, x16) // str w16, [sp, #0x2630]
     x16 = ((x10 - x8)) // sub w16, w10, w8
     x8 = ((x9 ^ x15)) // eor w8, w9, w15
-    x9 = ld8(m.frame, 0x2050) // ldr x9, [sp, #0x2050]
+    x9 = ld8(framePtr, 0x2050) // ldr x9, [sp, #0x2050]
     x12 = (0x1bc) // mov w12, #0x1bc
     x10 = ((x12 & ((x8) << 1))) // and w10, w12, w8, lsl #1
     x8 = ((x8 + x0)) // add w8, w8, w0
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2600, x8) // str w8, [sp, #0x2600]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2600, x8) // str w8, [sp, #0x2600]
     x8 = ((x9 ^ x15)) // eor w8, w9, w15
-    x9 = ld8(m.frame, 0x2400) // ldr x9, [sp, #0x2400]
+    x9 = ld8(framePtr, 0x2400) // ldr x9, [sp, #0x2400]
     x10 = (0x136) // mov w10, #0x136
     x0 = 0x67f62c9b // movk w0, #0x67f6, lsl #16
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x8 = ((x8 + x0)) // add w8, w8, w0
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x25a0, x8) // str w8, [sp, #0x25a0]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x25a0, x8) // str w8, [sp, #0x25a0]
     x8 = ((x9 ^ x15)) // eor w8, w9, w15
-    x9 = ld8(m.frame, 0x2048) // ldr x9, [sp, #0x2048]
+    x9 = ld8(framePtr, 0x2048) // ldr x9, [sp, #0x2048]
     x10 = ((x11 & ((x8) << 1))) // and w10, w11, w8, lsl #1
     x11 = 0x424f39e5 // movk w11, #0x424f, lsl #16
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x8 = ((x8 + x11)) // add w8, w8, w11
     x4 = (0x54) // mov w4, #0x54
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2610, x8) // str w8, [sp, #0x2610]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2610, x8) // str w8, [sp, #0x2610]
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x23f8) // ldr x9, [sp, #0x23f8]
+    x9 = ld8(framePtr, 0x23f8) // ldr x9, [sp, #0x23f8]
     x10 = (0x1ea) // mov w10, #0x1ea
     x11 = 0x3656bbf5 // movk w11, #0x3656, lsl #16
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x11)) // add w8, w8, w11
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2578, x8) // str w8, [sp, #0x2578]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2578, x8) // str w8, [sp, #0x2578]
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x23b0) // ldr x9, [sp, #0x23b0]
+    x9 = ld8(framePtr, 0x23b0) // ldr x9, [sp, #0x23b0]
     x10 = (0x8c) // mov w10, #0x8c
     x11 = 0x7fe98346 // movk w11, #0x7fe9, lsl #16
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x11)) // add w8, w8, w11
-    x8 = ((x8 - x10)) // sub w8, w8, w10
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
     x9 = ((x9 ^ x4)) // eor w9, w9, w4
     x11 = (0xae) // mov w11, #0xae
-    st4(m.frame, 0x25e0, x8) // str w8, [sp, #0x25e0]
-    x8 = ld8(m.frame, 0x1f88) // ldr x8, [sp, #0x1f88]
+    st4(framePtr, 0x25e0, x8) // str w8, [sp, #0x25e0]
+    x8 = ld8(framePtr, 0x1f88) // ldr x8, [sp, #0x1f88]
     x10 = ((x11 & ((x9) << 1))) // and w10, w11, w9, lsl #1
-    x9 = ((x9 - x10)) // sub w9, w9, w10
-    st4(m.frame, 0x25f0, x9) // str w9, [sp, #0x25f0]
-    x9 = ld8(m.frame, 0x1f78) // ldr x9, [sp, #0x1f78]
-    x8 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x8))) // ldrb w8, [x13, x8]
+    x9 = ((x9 - x10)) & 0xffffffff // sub w9, w9, w10
+    st4(framePtr, 0x25f0, x9) // str w9, [sp, #0x25f0]
+    x9 = ld8(framePtr, 0x1f78) // ldr x9, [sp, #0x1f78]
+    x8 = (ld1(framePtr, x13 - frameBase + 0 + x8)) // ldrb w8, [x13, x8]
     x15 = x13 // mov x15, x13
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) // ldrb w9, [x13, x9]
     x8 = ((x8 ^ x4)) // eor w8, w8, w4
     x10 = 0x75240f // movk w10, #0x75, lsl #16
     x13 = (0x160) // mov w13, #0x160
     x10 = ((x8 + x10)) // add w10, w8, w10
     x8 = ((x13 & ((x8) << 1))) // and w8, w13, w8, lsl #1
-    st4(m.frame, 0x27f0, x3) // str w3, [sp, #0x27f0]
+    st4(framePtr, 0x27f0, x3) // str w3, [sp, #0x27f0]
     x3 = ((x10 - x8)) // sub w3, w10, w8
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1f60) // ldr x9, [sp, #0x1f60]
+    x9 = ld8(framePtr, 0x1f60) // ldr x9, [sp, #0x1f60]
     x10 = (0x9a) // mov w10, #0x9a
     x13 = 0x1cde974d // movk w13, #0x1cde, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x13)) // add w8, w8, w13
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2538, x8) // str w8, [sp, #0x2538]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2538, x8) // str w8, [sp, #0x2538]
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1f70) // ldr x9, [sp, #0x1f70]
+    x9 = ld8(framePtr, 0x1f70) // ldr x9, [sp, #0x1f70]
     x10 = (0xa8) // mov w10, #0xa8
     x13 = 0x4bee8054 // movk w13, #0x4bee, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x13)) // add w8, w8, w13
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2558, x8) // str w8, [sp, #0x2558]
-    x8 = ld8(m.frame, 0x2380) // ldr x8, [sp, #0x2380]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2558, x8) // str w8, [sp, #0x2558]
+    x8 = ld8(framePtr, 0x2380) // ldr x8, [sp, #0x2380]
     x9 = ((x9 ^ x4)) // eor w9, w9, w4
     x10 = (0x56) // mov w10, #0x56
     x10 = ((x10 & ((x9) << 1))) // and w10, w10, w9, lsl #1
     x0 = ((x9 - x10)) // sub w0, w9, w10
-    x9 = ld8(m.frame, 0x1f58) // ldr x9, [sp, #0x1f58]
-    x8 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x8))) // ldrb w8, [x15, x8]
+    x9 = ld8(framePtr, 0x1f58) // ldr x9, [sp, #0x1f58]
+    x8 = (ld1(framePtr, x15 - frameBase + 0 + x8)) // ldrb w8, [x15, x8]
     x1 = (0xa) // mov w1, #0xa
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x8 ^ x4)) // eor w8, w8, w4
     x10 = 0xe2c834 // movk w10, #0xe2, lsl #16
     x10 = ((x10 + x8)) // add w10, w10, w8
     x8 = ((x1 & ((x8) << 1))) // and w8, w1, w8, lsl #1
-    x8 = ((x10 - x8)) // sub w8, w10, w8
-    st4(m.frame, 0x25e8, x8) // str w8, [sp, #0x25e8]
+    x8 = ((x10 - x8)) & 0xffffffff // sub w8, w10, w8
+    st4(framePtr, 0x25e8, x8) // str w8, [sp, #0x25e8]
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1f50) // ldr x9, [sp, #0x1f50]
+    x9 = ld8(framePtr, 0x1f50) // ldr x9, [sp, #0x1f50]
     x10 = (0xd8) // mov w10, #0xd8
     x13 = 0x337fa76c // movk w13, #0x337f, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x13)) // add w8, w8, w13
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2528, x8) // str w8, [sp, #0x2528]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2528, x8) // str w8, [sp, #0x2528]
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1f40) // ldr x9, [sp, #0x1f40]
+    x9 = ld8(framePtr, 0x1f40) // ldr x9, [sp, #0x1f40]
     x10 = (0x13c) // mov w10, #0x13c
     x13 = 0x1eb7b69e // movk w13, #0x1eb7, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x13)) // add w8, w8, w13
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2518, x8) // str w8, [sp, #0x2518]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2518, x8) // str w8, [sp, #0x2518]
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1f68) // ldr x9, [sp, #0x1f68]
+    x9 = ld8(framePtr, 0x1f68) // ldr x9, [sp, #0x1f68]
     x10 = (0x1ec) // mov w10, #0x1ec
     x13 = 0x555630f6 // movk w13, #0x5556, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x13)) // add w8, w8, w13
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2530, x8) // str w8, [sp, #0x2530]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2530, x8) // str w8, [sp, #0x2530]
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2388) // ldr x9, [sp, #0x2388]
+    x9 = ld8(framePtr, 0x2388) // ldr x9, [sp, #0x2388]
     x10 = ((x12 & ((x8) << 1))) // and w10, w12, w8, lsl #1
     x12 = 0x411fcede // movk w12, #0x411f, lsl #16
     x8 = ((x8 + x12)) // add w8, w8, w12
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2510, x8) // str w8, [sp, #0x2510]
-    x8 = ld8(m.frame, 0x2370) // ldr x8, [sp, #0x2370]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2510, x8) // str w8, [sp, #0x2510]
+    x8 = ld8(framePtr, 0x2370) // ldr x8, [sp, #0x2370]
     x9 = ((x9 ^ x4)) & 0xffffffff // eor w9, w9, w4
     x10 = (x9 & 0x7f) << 1 // ubfiz w10, w9, #1, #7
     x1 = ((x9 - x10)) // sub w1, w9, w10
-    x8 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x8))) // ldrb w8, [x15, x8]
-    x9 = ld8(m.frame, 0x2340) // ldr x9, [sp, #0x2340]
+    x8 = (ld1(framePtr, x15 - frameBase + 0 + x8)) // ldrb w8, [x15, x8]
+    x9 = ld8(framePtr, 0x2340) // ldr x9, [sp, #0x2340]
     x17 = (0xba) // mov w17, #0xba
     x8 = ((x8 ^ x4)) // eor w8, w8, w4
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = ((x11 & ((x8) << 1))) // and w10, w11, w8, lsl #1
     x11 = 0x6636b757 // movk w11, #0x6636, lsl #16
     x8 = ((x8 + x11)) // add w8, w8, w11
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2520, x8) // str w8, [sp, #0x2520]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2520, x8) // str w8, [sp, #0x2520]
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2368) // ldr x9, [sp, #0x2368]
+    x9 = ld8(framePtr, 0x2368) // ldr x9, [sp, #0x2368]
     x10 = (0x1b0) // mov w10, #0x1b0
     x11 = 0x684602d8 // movk w11, #0x6846, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = ((x10 & ((x8) << 1))) // and w10, w10, w8, lsl #1
     x8 = ((x8 + x11)) // add w8, w8, w11
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x24c8, x8) // str w8, [sp, #0x24c8]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x24c8, x8) // str w8, [sp, #0x24c8]
     x8 = ((x9 ^ x4)) // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2038) // ldr x9, [sp, #0x2038]
+    x9 = ld8(framePtr, 0x2038) // ldr x9, [sp, #0x2038]
     x11 = 0x769d215d // movk w11, #0x769d, lsl #16
     x10 = ((x17 & ((x8) << 1))) // and w10, w17, w8, lsl #1
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x8 + x11)) // add w8, w8, w11
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x24f8, x8) // str w8, [sp, #0x24f8]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x24f8, x8) // str w8, [sp, #0x24f8]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2028) // ldr x9, [sp, #0x2028]
+    x9 = ld8(framePtr, 0x2028) // ldr x9, [sp, #0x2028]
     x10 = ((x8 << 1)) // lsl w10, w8, #1
     x10 = ((x10 & 0x180)) // and w10, w10, #0x180
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
-    st4(m.frame, 0x25d8, x8) // str w8, [sp, #0x25d8]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
+    st4(framePtr, 0x25d8, x8) // str w8, [sp, #0x25d8]
     x11 = 0xf46a1e1 // movk w11, #0xf46, lsl #16
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2008) // ldr x9, [sp, #0x2008]
+    x9 = ld8(framePtr, 0x2008) // ldr x9, [sp, #0x2008]
     x10 = ((x8 << 1)) // lsl w10, w8, #1
     x10 = ((x10 & 0xffffffbf)) // and w10, w10, #0xffffffbf
     x24 = ((x8 - x10)) // sub w24, w8, w10
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = 0x4c0172 // movk w10, #0x4c, lsl #16
     x12 = 0x1b9506f1 // movk w12, #0x1b95, lsl #16
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2358) // ldr x9, [sp, #0x2358]
+    x9 = ld8(framePtr, 0x2358) // ldr x9, [sp, #0x2358]
     x10 = ((x10 + x8)) // add w10, w10, w8
     x8 = ((x8 << 1)) // lsl w8, w8, #1
     x8 = ((x8 & 0x40)) // and w8, w8, #0x40
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x17 = ((x10 - x8)) // sub w17, w10, w8
     x25 = (x14 >> 1) & 0x7f // ubfx w25, w14, #1, #7
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2010) // ldr x9, [sp, #0x2010]
+    x9 = ld8(framePtr, 0x2010) // ldr x9, [sp, #0x2010]
     x10 = ((x8 << 1)) // lsl w10, w8, #1
     x10 = ((x10 & 0xffffff9f)) // and w10, w10, #0xffffff9f
     x2 = ((x8 - x10)) // sub w2, w8, w10
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = 0x342f58 // movk w10, #0x34, lsl #16
     x25 = (x25 & 0x7f) | ((x14 << 7) & 0xffffff80) // bfi w25, w14, #7, #0x19
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x23d8) // ldr x9, [sp, #0x23d8]
+    x9 = ld8(framePtr, 0x23d8) // ldr x9, [sp, #0x23d8]
     x10 = ((x10 + x8)) // add w10, w10, w8
     x8 = ((x8 << 1)) // lsl w8, w8, #1
     x8 = ((x8 & 0x60)) // and w8, w8, #0x60
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
-    x8 = ((x10 - x8)) // sub w8, w10, w8
-    st4(m.frame, 0x25d0, x8) // str w8, [sp, #0x25d0]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
+    x8 = ((x10 - x8)) & 0xffffffff // sub w8, w10, w8
+    st4(framePtr, 0x25d0, x8) // str w8, [sp, #0x25d0]
     x27 = 0x6ade5d11 // movk w27, #0x6ade, lsl #16
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x23f0) // ldr x9, [sp, #0x23f0]
+    x9 = ld8(framePtr, 0x23f0) // ldr x9, [sp, #0x23f0]
     x10 = ((x8 << 1)) // lsl w10, w8, #1
     x8 = ((x8 + x11)) // add w8, w8, w11
     x10 = ((x10 & 0xffffffc3)) // and w10, w10, #0xffffffc3
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x24b0, x8) // str w8, [sp, #0x24b0]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x24b0, x8) // str w8, [sp, #0x24b0]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2348) // ldr x9, [sp, #0x2348]
+    x9 = ld8(framePtr, 0x2348) // ldr x9, [sp, #0x2348]
     x10 = 0xbbbf4f // movk w10, #0xbb, lsl #16
     x10 = ((x10 + x8)) // add w10, w10, w8
     x8 = ((x8 << 1)) // lsl w8, w8, #1
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x8 & 0xf0)) // and w8, w8, #0xf0
     x22 = ((x10 - x8)) // sub w22, w10, w8
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1fd8) // ldr x9, [sp, #0x1fd8]
+    x9 = ld8(framePtr, 0x1fd8) // ldr x9, [sp, #0x1fd8]
     x11 = 0x4f2fcfdd // movk w11, #0x4f2f, lsl #16
-    x10 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w10, [x15, x9]
+    x10 = (ld1(framePtr, x15 - frameBase + 0 + x9)) & 0xffffffff // ldrb w10, [x15, x9]
     x9 = ((x8 << 1)) // lsl w9, w8, #1
     x8 = ((x8 + x11)) // add w8, w8, w11
     x9 = ((x9 & 0xbbbbbbbb)) // and w9, w9, #0xbbbbbbbb
-    x8 = ((x8 - x9)) // sub w8, w8, w9
-    st4(m.frame, 0x2508, x10) // str w10, [sp, #0x2508]
-    st4(m.frame, 0x2498, x8) // str w8, [sp, #0x2498]
+    x8 = ((x8 - x9)) & 0xffffffff // sub w8, w8, w9
+    st4(framePtr, 0x2508, x10) // str w10, [sp, #0x2508]
+    st4(framePtr, 0x2498, x8) // str w8, [sp, #0x2498]
     x8 = ((x10 ^ x4)) & 0xffffffff // eor w8, w10, w4
     x10 = 0x4657e30 // movk w10, #0x465, lsl #16
     x9 = ((x8 << 1)) // lsl w9, w8, #1
     x8 = ((x8 + x10)) // add w8, w8, w10
-    x10 = ld8(m.frame, 0x1fe0) // ldr x10, [sp, #0x1fe0]
+    x10 = ld8(framePtr, 0x1fe0) // ldr x10, [sp, #0x1fe0]
     x9 = ((x9 & 0x60)) // and w9, w9, #0x60
-    x8 = ((x8 - x9)) // sub w8, w8, w9
-    x10 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x10))) // ldrb w10, [x15, x10]
-    st4(m.frame, 0x24f0, x8) // str w8, [sp, #0x24f0]
-    x8 = ld8(m.frame, 0x2350) // ldr x8, [sp, #0x2350]
+    x8 = ((x8 - x9)) & 0xffffffff // sub w8, w8, w9
+    x10 = (ld1(framePtr, x15 - frameBase + 0 + x10)) & 0xffffffff // ldrb w10, [x15, x10]
+    st4(framePtr, 0x24f0, x8) // str w8, [sp, #0x24f0]
+    x8 = ld8(framePtr, 0x2350) // ldr x8, [sp, #0x2350]
     x11 = 0x472f91cf // movk w11, #0x472f, lsl #16
     x9 = ((x10 ^ x4)) & 0xffffffff // eor w9, w10, w4
-    st4(m.frame, 0x2500, x10) // str w10, [sp, #0x2500]
+    st4(framePtr, 0x2500, x10) // str w10, [sp, #0x2500]
     x10 = ((x9 << 1)) // lsl w10, w9, #1
     x9 = ((x9 + x11)) // add w9, w9, w11
     x10 = ((x10 & 0xffffff9f)) // and w10, w10, #0xffffff9f
-    x9 = ((x9 - x10)) // sub w9, w9, w10
-    st4(m.frame, 0x24e0, x9) // str w9, [sp, #0x24e0]
-    x9 = ld8(m.frame, 0x1fc8) // ldr x9, [sp, #0x1fc8]
-    x8 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x8))) // ldrb w8, [x15, x8]
+    x9 = ((x9 - x10)) & 0xffffffff // sub w9, w9, w10
+    st4(framePtr, 0x24e0, x9) // str w9, [sp, #0x24e0]
+    x9 = ld8(framePtr, 0x1fc8) // ldr x9, [sp, #0x1fc8]
+    x8 = (ld1(framePtr, x15 - frameBase + 0 + x8)) // ldrb w8, [x15, x8]
     x10 = 0xcb3945 // movk w10, #0xcb, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x8 ^ x4)) & 0xffffffff // eor w8, w8, w4
     x10 = ((x8 + x10)) // add w10, w8, w10
     x8 = ((x8 << 1)) // lsl w8, w8, #1
     x8 = ((x8 & 0x38)) // and w8, w8, #0x38
     x19 = ((x10 - x8)) // sub w19, w10, w8
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x23c8) // ldr x9, [sp, #0x23c8]
-    x11 = (ld4(m.frame, 0x2650)) // ldr w11, [sp, #0x2650]
+    x9 = ld8(framePtr, 0x23c8) // ldr x9, [sp, #0x23c8]
+    x11 = (ld4(framePtr, 0x2650)) // ldr w11, [sp, #0x2650]
     x10 = ((x8 << 1)) // lsl w10, w8, #1
     x10 = ((x10 & 0x8)) // and w10, w10, #8
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x8 + x11)) // add w8, w8, w11
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x2490, x8) // str w8, [sp, #0x2490]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x2490, x8) // str w8, [sp, #0x2490]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1fb8) // ldr x9, [sp, #0x1fb8]
+    x9 = ld8(framePtr, 0x1fb8) // ldr x9, [sp, #0x1fb8]
     x10 = ((x8 << 1)) // lsl w10, w8, #1
     x11 = 0x242b3c70 // movk w11, #0x242b, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x8 + x11)) // add w8, w8, w11
     x10 = ((x10 & 0xe0)) // and w10, w10, #0xe0
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x24e8, x8) // str w8, [sp, #0x24e8]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x24e8, x8) // str w8, [sp, #0x24e8]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2060) // ldr x9, [sp, #0x2060]
+    x9 = ld8(framePtr, 0x2060) // ldr x9, [sp, #0x2060]
     x10 = ((x8 << 1)) // lsl w10, w8, #1
     x11 = 0x76682dc7 // movk w11, #0x7668, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x8 + x11)) // add w8, w8, w11
     x10 = ((x10 & 0xffffff8f)) // and w10, w10, #0xffffff8f
-    x8 = ((x8 - x10)) // sub w8, w8, w10
-    st4(m.frame, 0x24d8, x8) // str w8, [sp, #0x24d8]
+    x8 = ((x8 - x10)) & 0xffffffff // sub w8, w8, w10
+    st4(framePtr, 0x24d8, x8) // str w8, [sp, #0x24d8]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2058) // ldr x9, [sp, #0x2058]
+    x9 = ld8(framePtr, 0x2058) // ldr x9, [sp, #0x2058]
     x10 = ((x8 << 1)) // lsl w10, w8, #1
     x10 = ((x10 & 0x3c)) // and w10, w10, #0x3c
     x30 = ((x8 - x10)) // sub w30, w8, w10
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
-    x11 = ld8(m.frame, 0x1fa8) // ldr x11, [sp, #0x1fa8]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
+    x11 = ld8(framePtr, 0x1fa8) // ldr x11, [sp, #0x1fa8]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2040) // ldr x9, [sp, #0x2040]
+    x9 = ld8(framePtr, 0x2040) // ldr x9, [sp, #0x2040]
     x10 = ((x8 << 1)) // lsl w10, w8, #1
     x10 = ((x10 & 0xeeeeeeee)) // and w10, w10, #0xeeeeeeee
     x4 = (0x54) // mov w4, #0x54
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x10 = ((x8 - x10)) // sub w10, w8, w10
-    x11 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x11))) // ldrb w11, [x15, x11]
+    x11 = (ld1(framePtr, x15 - frameBase + 0 + x11)) // ldrb w11, [x15, x11]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
     x9 = 0xf5d3a0 // movk w9, #0xf5, lsl #16
     x9 = ((x9 + x8)) // add w9, w9, w8
     x8 = ((x8 << 1)) // lsl w8, w8, #1
     x8 = ((x8 & 0xffffff87)) // and w8, w8, #0xffffff87
     x23 = ((x9 - x8)) // sub w23, w9, w8
-    x9 = ld8(m.frame, 0x2238) // ldr x9, [sp, #0x2238]
+    x9 = ld8(framePtr, 0x2238) // ldr x9, [sp, #0x2238]
     x8 = ((x11 ^ x4)) & 0xffffffff // eor w8, w11, w4
     x11 = ((x8 << 1)) // lsl w11, w8, #1
     x11 = ((x11 & 0xdddddddd)) // and w11, w11, #0xdddddddd
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x13 = ((x8 - x11)) // sub w13, w8, w11
     x11 = 0x52f8aa // movk w11, #0x52, lsl #16
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x23b8) // ldr x9, [sp, #0x23b8]
+    x9 = ld8(framePtr, 0x23b8) // ldr x9, [sp, #0x23b8]
     x11 = ((x11 + x8)) // add w11, w11, w8
     x8 = ((x8 << 1)) // lsl w8, w8, #1
     x8 = ((x8 & 0x60)) // and w8, w8, #0x60
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x20 = ((x11 - x8)) // sub w20, w11, w8
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x23a8) // ldr x9, [sp, #0x23a8]
+    x9 = ld8(framePtr, 0x23a8) // ldr x9, [sp, #0x23a8]
     x11 = ((x8 << 1)) // lsl w11, w8, #1
     x8 = ((x8 + x12)) // add w8, w8, w12
     x11 = ((x11 & 0xffffffe3)) // and w11, w11, #0xffffffe3
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
-    x8 = ((x8 - x11)) // sub w8, w8, w11
-    st4(m.frame, 0x2488, x8) // str w8, [sp, #0x2488]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
+    x8 = ((x8 - x11)) & 0xffffffff // sub w8, w8, w11
+    st4(framePtr, 0x2488, x8) // str w8, [sp, #0x2488]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1f80) // ldr x9, [sp, #0x1f80]
+    x9 = ld8(framePtr, 0x1f80) // ldr x9, [sp, #0x1f80]
     x11 = ((x8 << 1)) // lsl w11, w8, #1
     x12 = 0x184ecf33 // movk w12, #0x184e, lsl #16
     x8 = ((x8 + x12)) // add w8, w8, w12
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x11 = ((x11 & 0x66666666)) // and w11, w11, #0x66666666
-    x8 = ((x8 - x11)) // sub w8, w8, w11
-    st4(m.frame, 0x24d0, x8) // str w8, [sp, #0x24d0]
+    x8 = ((x8 - x11)) & 0xffffffff // sub w8, w8, w11
+    st4(framePtr, 0x24d0, x8) // str w8, [sp, #0x24d0]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1f90) // ldr x9, [sp, #0x1f90]
+    x9 = ld8(framePtr, 0x1f90) // ldr x9, [sp, #0x1f90]
     x11 = 0x187078 // movk w11, #0x18, lsl #16
     x11 = ((x11 + x8)) // add w11, w11, w8
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x8 << 1)) // lsl w8, w8, #1
     x8 = ((x8 & 0x1e0)) // and w8, w8, #0x1e0
     x7 = ((x11 - x8)) // sub w7, w11, w8
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1fa0) // ldr x9, [sp, #0x1fa0]
+    x9 = ld8(framePtr, 0x1fa0) // ldr x9, [sp, #0x1fa0]
     x11 = ((x8 << 1)) // lsl w11, w8, #1
     x12 = 0x42f51510 // movk w12, #0x42f5, lsl #16
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x8 + x12)) // add w8, w8, w12
     x11 = ((x11 & 0x20)) // and w11, w11, #0x20
-    x8 = ((x8 - x11)) // sub w8, w8, w11
-    st4(m.frame, 0x2480, x8) // str w8, [sp, #0x2480]
+    x8 = ((x8 - x11)) & 0xffffffff // sub w8, w8, w11
+    st4(framePtr, 0x2480, x8) // str w8, [sp, #0x2480]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x1f98) // ldr x9, [sp, #0x1f98]
+    x9 = ld8(framePtr, 0x1f98) // ldr x9, [sp, #0x1f98]
     x11 = ((x8 << 1)) // lsl w11, w8, #1
     x11 = ((x11 & 0x180)) // and w11, w11, #0x180
     x21 = ((x8 - x11)) // sub w21, w8, w11
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x12 = 0x50dca5cf // movk w12, #0x50dc, lsl #16
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x23a0) // ldr x9, [sp, #0x23a0]
+    x9 = ld8(framePtr, 0x23a0) // ldr x9, [sp, #0x23a0]
     x11 = ((x8 << 1)) // lsl w11, w8, #1
     x8 = ((x8 + x12)) // add w8, w8, w12
     x11 = ((x11 & 0xffffff9f)) // and w11, w11, #0xffffff9f
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
-    x8 = ((x8 - x11)) // sub w8, w8, w11
-    st4(m.frame, 0x24c0, x8) // str w8, [sp, #0x24c0]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
+    x8 = ((x8 - x11)) & 0xffffffff // sub w8, w8, w11
+    st4(framePtr, 0x24c0, x8) // str w8, [sp, #0x24c0]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2398) // ldr x9, [sp, #0x2398]
+    x9 = ld8(framePtr, 0x2398) // ldr x9, [sp, #0x2398]
     x11 = ((x8 << 1)) // lsl w11, w8, #1
     x11 = ((x11 & 0x20)) // and w11, w11, #0x20
     x12 = ((x8 - x11)) // sub w12, w8, w11
-    x9 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w9, [x15, x9]
+    x9 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w9, [x15, x9]
     x8 = ((x9 ^ x4)) & 0xffffffff // eor w8, w9, w4
-    x9 = ld8(m.frame, 0x2390) // ldr x9, [sp, #0x2390]
-    x11 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x9))) // ldrb w11, [x15, x9]
+    x9 = ld8(framePtr, 0x2390) // ldr x9, [sp, #0x2390]
+    x11 = (ld1(framePtr, x15 - frameBase + 0 + x9)) // ldrb w11, [x15, x9]
     x9 = 0x711c26 // movk w9, #0x71, lsl #16
     x9 = ((x8 + x9)) // add w9, w8, w9
     x8 = ((x8 << 1)) // lsl w8, w8, #1
     x8 = ((x8 & 0x1c)) // and w8, w8, #0x1c
     x9 = ((x9 - x8)) // sub w9, w9, w8
     x8 = ((x11 ^ x4)) & 0xffffffff // eor w8, w11, w4
-    x11 = ld8(m.frame, 0x2240) // ldr x11, [sp, #0x2240]
+    x11 = ld8(framePtr, 0x2240) // ldr x11, [sp, #0x2240]
     x14 = ((x8 << 1)) // lsl w14, w8, #1
     x8 = ((x8 + x27)) // add w8, w8, w27
     x14 = ((x14 & 0x22222222)) // and w14, w14, #0x22222222
-    x11 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x11))) // ldrb w11, [x15, x11]
-    x8 = ((x8 - x14)) // sub w8, w8, w14
-    st4(m.frame, 0x24b8, x8) // str w8, [sp, #0x24b8]
+    x11 = (ld1(framePtr, x15 - frameBase + 0 + x11)) // ldrb w11, [x15, x11]
+    x8 = ((x8 - x14)) & 0xffffffff // sub w8, w8, w14
+    st4(framePtr, 0x24b8, x8) // str w8, [sp, #0x24b8]
     x8 = ((x11 ^ x4)) & 0xffffffff // eor w8, w11, w4
-    x11 = ld8(m.frame, 0x1f20) // ldr x11, [sp, #0x1f20]
+    x11 = ld8(framePtr, 0x1f20) // ldr x11, [sp, #0x1f20]
     x14 = 0xbed3c6 // movk w14, #0xbe, lsl #16
     x14 = ((x14 + x8)) // add w14, w14, w8
     x8 = ((x8 << 1)) // lsl w8, w8, #1
-    x11 = (ld1(m.frame, uint64(x15 - m.frameBase + 0 + x11))) // ldrb w11, [x15, x11]
+    x11 = (ld1(framePtr, x15 - frameBase + 0 + x11)) // ldrb w11, [x15, x11]
     x8 = ((x8 & 0x8)) // and w8, w8, #8
     x8 = ((x14 - x8)) // sub w8, w14, w8
     x11 = ((x11 ^ x4)) & 0xffffffff // eor w11, w11, w4
@@ -636,7 +685,7 @@ func arm64Block(m *arm64Mem) {
     x11 = ((x11 << 1)) // lsl w11, w11, #1
     x11 = ((x11 & 0xffffff3f)) // and w11, w11, #0xffffff3f
     x27 = ((x14 - x11)) // sub w27, w14, w11
-    x14 = (ld4(m.frame, 0x2740)) // ldr w14, [sp, #0x2740]
+    x14 = (ld4(framePtr, 0x2740)) // ldr w14, [sp, #0x2740]
     x11 = 0x8689a800 // movk w11, #0x8689, lsl #16
     x11 = ((x11 + ((x14) << 8))) // add w11, w11, w14, lsl #8
     x14 = 0x38885d00 // movk w14, #0x3888, lsl #16
@@ -645,18 +694,18 @@ func arm64Block(m *arm64Mem) {
     x15 = 0x678188f5 // movk w15, #0x6781, lsl #16
     x14 = ((x14 & ((x11) << 1))) // and w14, w14, w11, lsl #1
     x11 = ((x11 + x15)) // add w11, w11, w15
-    x11 = ((x11 - x14)) // sub w11, w11, w14
+    x11 = ((x11 - x14)) & 0xffffffff // sub w11, w11, w14
     x14 = (0x45e50000) // mov w14, #0x45e50000
-    st4(m.frame, 0x2740, x11) // str w11, [sp, #0x2740]
+    st4(framePtr, 0x2740, x11) // str w11, [sp, #0x2740]
     x11 = ((x14 + ((x6) << 16))) // add w11, w14, w6, lsl #16
     x11 = ((x11 ^ x14)) // eor w11, w11, w14
     x14 = (0xb020000) // mov w14, #0xb020000
     x15 = 0x5810a4c // movk w15, #0x581, lsl #16
     x14 = ((x14 & ((x11) << 1))) // and w14, w14, w11, lsl #1
     x11 = ((x11 + x15)) // add w11, w11, w15
-    x11 = ((x11 - x14)) // sub w11, w11, w14
-    st4(m.frame, 0x2550, x11) // str w11, [sp, #0x2550]
-    x11 = (ld4(m.frame, 0x25f8)) // ldr w11, [sp, #0x25f8]
+    x11 = ((x11 - x14)) & 0xffffffff // sub w11, w11, w14
+    st4(framePtr, 0x2550, x11) // str w11, [sp, #0x2550]
+    x11 = (ld4(framePtr, 0x25f8)) // ldr w11, [sp, #0x25f8]
     x14 = (0x19a90000) // mov w14, #0x19a90000
     x15 = (0x500000) // mov w15, #0x500000
     x11 = ((x14 + ((x11) << 16))) // add w11, w14, w11, lsl #16
@@ -672,8 +721,8 @@ func arm64Block(m *arm64Mem) {
     x4 = 0x62423dc6 // movk w4, #0x6242, lsl #16
     x15 = ((x15 & ((x11) << 1))) // and w15, w15, w11, lsl #1
     x11 = ((x11 + x4)) // add w11, w11, w4
-    x11 = ((x11 - x15)) // sub w11, w11, w15
-    st4(m.frame, 0x2548, x11) // str w11, [sp, #0x2548]
+    x11 = ((x11 - x15)) & 0xffffffff // sub w11, w11, w15
+    st4(framePtr, 0x2548, x11) // str w11, [sp, #0x2548]
     x11 = 0xeb504200 // movk w11, #0xeb50, lsl #16
     x11 = ((x11 + ((x16) << 8))) // add w11, w11, w16, lsl #8
     x15 = 0x75c0a600 // movk w15, #0x75c0, lsl #16
@@ -682,8 +731,8 @@ func arm64Block(m *arm64Mem) {
     x16 = ((x15 & ((x11) << 1))) // and w16, w15, w11, lsl #1
     x15 = 0x2e512659 // movk w15, #0x2e51, lsl #16
     x11 = ((x11 + x15)) // add w11, w11, w15
-    x11 = ((x11 - x16)) // sub w11, w11, w16
-    st4(m.frame, 0x2570, x11) // str w11, [sp, #0x2570]
+    x11 = ((x11 - x16)) & 0xffffffff // sub w11, w11, w16
+    st4(framePtr, 0x2570, x11) // str w11, [sp, #0x2570]
     x11 = 0xe57a100 // movk w11, #0xe57, lsl #16
     x11 = ((x11 + ((x3) << 8))) // add w11, w11, w3, lsl #8
     x15 = 0x837bb000 // movk w15, #0x837b, lsl #16
@@ -692,8 +741,8 @@ func arm64Block(m *arm64Mem) {
     x16 = ((x15 & ((x11) << 1))) // and w16, w15, w11, lsl #1
     x15 = 0x6a149972 // movk w15, #0x6a14, lsl #16
     x11 = ((x11 + x15)) // add w11, w11, w15
-    x11 = ((x11 - x16)) // sub w11, w11, w16
-    st4(m.frame, 0x2458, x11) // str w11, [sp, #0x2458]
+    x11 = ((x11 - x16)) & 0xffffffff // sub w11, w11, w16
+    st4(framePtr, 0x2458, x11) // str w11, [sp, #0x2458]
     x11 = (0x5b7f0000) // mov w11, #0x5b7f0000
     x16 = ((x11 + ((x1) << 16))) // add w16, w11, w1, lsl #16
     x16 = ((x16 ^ x11)) // eor w16, w16, w11
@@ -701,8 +750,8 @@ func arm64Block(m *arm64Mem) {
     x1 = ((x11 & ((x16) << 1))) // and w1, w11, w16, lsl #1
     x11 = 0x791f5969 // movk w11, #0x791f, lsl #16
     x16 = ((x16 + x11)) // add w16, w16, w11
-    x11 = ((x16 - x1)) // sub w11, w16, w1
-    st4(m.frame, 0x25a8, x11) // str w11, [sp, #0x25a8]
+    x11 = ((x16 - x1)) & 0xffffffff // sub w11, w16, w1
+    st4(framePtr, 0x25a8, x11) // str w11, [sp, #0x25a8]
     x11 = (0x50df0000) // mov w11, #0x50df0000
     x16 = ((x11 + ((x24) << 16))) // add w16, w11, w24, lsl #16
     x16 = ((x16 ^ x11)) // eor w16, w16, w11
@@ -729,8 +778,8 @@ func arm64Block(m *arm64Mem) {
     x2 = ((x11 & ((x16) << 1))) // and w2, w11, w16, lsl #1
     x11 = 0x711a89a2 // movk w11, #0x711a, lsl #16
     x16 = ((x16 + x11)) // add w16, w16, w11
-    x11 = ((x16 - x2)) // sub w11, w16, w2
-    st4(m.frame, 0x2568, x11) // str w11, [sp, #0x2568]
+    x11 = ((x16 - x2)) & 0xffffffff // sub w11, w16, w2
+    st4(framePtr, 0x2568, x11) // str w11, [sp, #0x2568]
     x11 = (0xffffffffdd700000) // mov w11, #-0x22900000
     x16 = ((x11 + ((x5) << 16))) // add w16, w11, w5, lsl #16
     x11 = (0xffffffffbbf40000) // mov w11, #-0x440c0000
@@ -741,8 +790,8 @@ func arm64Block(m *arm64Mem) {
     x2 = ((x11 & ((x16) << 1))) // and w2, w11, w16, lsl #1
     x11 = 0x318c3df2 // movk w11, #0x318c, lsl #16
     x16 = ((x16 + x11)) // add w16, w16, w11
-    x11 = ((x16 - x2)) // sub w11, w16, w2
-    st4(m.frame, 0x24a8, x11) // str w11, [sp, #0x24a8]
+    x11 = ((x16 - x2)) & 0xffffffff // sub w11, w16, w2
+    st4(framePtr, 0x24a8, x11) // str w11, [sp, #0x24a8]
     x11 = 0x220ae00 // movk w11, #0x220, lsl #16
     x2 = ((x11 + ((x17) << 8))) // add w2, w11, w17, lsl #8
     x11 = 0x4e222000 // movk w11, #0x4e22, lsl #16
@@ -751,9 +800,9 @@ func arm64Block(m *arm64Mem) {
     x3 = ((x11 & ((x2) << 1))) // and w3, w11, w2, lsl #1
     x11 = 0xbae2a5e // movk w11, #0xbae, lsl #16
     x2 = ((x2 + x11)) // add w2, w2, w11
-    x15 = (ld4(m.frame, 0x2748)) // ldr w15, [sp, #0x2748]
-    x11 = ((x2 - x3)) // sub w11, w2, w3
-    st4(m.frame, 0x2460, x11) // str w11, [sp, #0x2460]
+    x15 = (ld4(framePtr, 0x2748)) // ldr w15, [sp, #0x2748]
+    x11 = ((x2 - x3)) & 0xffffffff // sub w11, w2, w3
+    st4(framePtr, 0x2460, x11) // str w11, [sp, #0x2460]
     x11 = 0x6f394200 // movk w11, #0x6f39, lsl #16
     x2 = ((x11 + ((x15) << 8))) // add w2, w11, w15, lsl #8
     x11 = 0x8d400 // movk w11, #8, lsl #16
@@ -764,13 +813,13 @@ func arm64Block(m *arm64Mem) {
     x3 = ((x11 & ((x2) << 1))) // and w3, w11, w2, lsl #1
     x11 = 0x6f998d8c // movk w11, #0x6f99, lsl #16
     x2 = ((x2 + x11)) // add w2, w2, w11
-    x11 = ((x2 - x3)) // sub w11, w2, w3
-    st4(m.frame, 0x2430, x11) // str w11, [sp, #0x2430]
-    x11 = (ld4(m.frame, 0x21c8)) // ldr w11, [sp, #0x21c8]
+    x11 = ((x2 - x3)) & 0xffffffff // sub w11, w2, w3
+    st4(framePtr, 0x2430, x11) // str w11, [sp, #0x2430]
+    x11 = (ld4(framePtr, 0x21c8)) // ldr w11, [sp, #0x21c8]
     x15 = 0xd8e07800 // movk w15, #0xd8e0, lsl #16
     x14 = ((x14 + x11)) // add w14, w14, w11
-    x14 = ((x14 - ((x6) << 1))) // sub w14, w14, w6, lsl #1
-    st4(m.frame, 0x2428, x14) // str w14, [sp, #0x2428]
+    x14 = ((x14 - ((x6) << 1))) & 0xffffffff // sub w14, w14, w6, lsl #1
+    st4(framePtr, 0x2428, x14) // str w14, [sp, #0x2428]
     x14 = 0x1d212900 // movk w14, #0x1d21, lsl #16
     x14 = ((x14 + ((x22) << 8))) // add w14, w14, w22, lsl #8
     x14 = ((x14 ^ x15)) // eor w14, w14, w15
@@ -795,36 +844,36 @@ func arm64Block(m *arm64Mem) {
     x19 = ((x14 & ((x10) << 1))) // and w19, w14, w10, lsl #1
     x14 = 0x631d5699 // movk w14, #0x631d, lsl #16
     x10 = ((x10 + x14)) // add w10, w10, w14
-    x10 = ((x10 - x19)) // sub w10, w10, w19
-    st4(m.frame, 0x2448, x10) // str w10, [sp, #0x2448]
+    x10 = ((x10 - x19)) & 0xffffffff // sub w10, w10, w19
+    st4(framePtr, 0x2448, x10) // str w10, [sp, #0x2448]
     x10 = (0xffffffff99ee0000) // mov w10, #-0x66120000
     x13 = ((x10 + ((x13) << 16))) // add w13, w10, w13, lsl #16
-    x10 = (ld4(m.frame, 0x2188)) // ldr w10, [sp, #0x2188]
+    x10 = (ld4(framePtr, 0x2188)) // ldr w10, [sp, #0x2188]
     x5 = 0x1c47d96d // movk w5, #0x1c47, lsl #16
     x13 = ((x13 ^ x10)) // eor w13, w13, w10
     x10 = (0xffffffffdf920000) // mov w10, #-0x206e0000
     x19 = ((x10 & ((x13) << 1))) // and w19, w10, w13, lsl #1
     x10 = 0x2fc9d1db // movk w10, #0x2fc9, lsl #16
     x13 = ((x13 + x10)) // add w13, w13, w10
-    x10 = ((x13 - x19)) // sub w10, w13, w19
-    st4(m.frame, 0x2420, x10) // str w10, [sp, #0x2420]
+    x10 = ((x13 - x19)) & 0xffffffff // sub w10, w13, w19
+    st4(framePtr, 0x2420, x10) // str w10, [sp, #0x2420]
     x10 = 0x42b68600 // movk w10, #0x42b6, lsl #16
     x19 = ((x10 + ((x20) << 8))) // add w19, w10, w20, lsl #8
-    x10 = (ld4(m.frame, 0x2180)) // ldr w10, [sp, #0x2180]
+    x10 = (ld4(framePtr, 0x2180)) // ldr w10, [sp, #0x2180]
     x19 = ((x19 ^ x10)) // eor w19, w19, w10
     x10 = 0x41c9f000 // movk w10, #0x41c9, lsl #16
     x20 = ((x10 & ((x19) << 1))) // and w20, w10, w19, lsl #1
     x10 = 0x20e4f82a // movk w10, #0x20e4, lsl #16
     x19 = ((x19 + x10)) // add w19, w19, w10
-    x10 = ((x19 - x20)) // sub w10, w19, w20
+    x10 = ((x19 - x20)) & 0xffffffff // sub w10, w19, w20
     x19 = ((x25 & 0xff)) & 0xffffffff // and w19, w25, #0xff
     x22 = ((x19 << 1)) // lsl w22, w19, #1
     x22 = ((x22 & 0x99999999)) // and w22, w22, #0x99999999
-    st4(m.frame, 0x25b0, x10) // str w10, [sp, #0x25b0]
-    x10 = ((x19 - x22)) // sub w10, w19, w22
-    st4(m.frame, 0x2540, x10) // str w10, [sp, #0x2540]
-    x10 = (ld4(m.frame, 0x25f0)) & 0xffffffff // ldr w10, [sp, #0x25f0]
-    x20 = ld8(m.frame, 0x1ec0) // ldr x20, [sp, #0x1ec0]
+    st4(framePtr, 0x25b0, x10) // str w10, [sp, #0x25b0]
+    x10 = ((x19 - x22)) & 0xffffffff // sub w10, w19, w22
+    st4(framePtr, 0x2540, x10) // str w10, [sp, #0x2540]
+    x10 = (ld4(framePtr, 0x25f0)) & 0xffffffff // ldr w10, [sp, #0x25f0]
+    x20 = ld8(framePtr, 0x1ec0) // ldr x20, [sp, #0x1ec0]
     x19 = ((x10 << 16)) // lsl w19, w10, #0x10
     x19 = ((x19 - ((0xa90) << 12))) // sub w19, w19, #0xa90, lsl #12
     x10 = (0xffffffffff570000) // mov w10, #-0xa90000
@@ -842,8 +891,8 @@ func arm64Block(m *arm64Mem) {
     x24 = ((x10 & ((x7) << 1))) // and w24, w10, w7, lsl #1
     x10 = 0x54675b69 // movk w10, #0x5467, lsl #16
     x7 = ((x7 + x10)) // add w7, w7, w10
-    x10 = ((x7 - x24)) // sub w10, w7, w24
-    st4(m.frame, 0x2468, x10) // str w10, [sp, #0x2468]
+    x10 = ((x7 - x24)) & 0xffffffff // sub w10, w7, w24
+    st4(framePtr, 0x2468, x10) // str w10, [sp, #0x2468]
     x10 = (0xf100000) // mov w10, #0xf100000
     x12 = ((x10 + ((x12) << 16))) // add w12, w10, w12, lsl #16
     x12 = ((x12 ^ x10)) // eor w12, w12, w10
@@ -888,44 +937,44 @@ func arm64Block(m *arm64Mem) {
     x0 = ((x9 & ((x8) << 1))) // and w0, w9, w8, lsl #1
     x9 = 0x2561b60e // movk w9, #0x2561, lsl #16
     x8 = ((x8 + x9)) // add w8, w8, w9
-    x9 = (ld4(m.frame, 0x25e8)) // ldr w9, [sp, #0x25e8]
+    x9 = (ld4(framePtr, 0x25e8)) // ldr w9, [sp, #0x25e8]
     x2 = ((x8 - x0)) // sub w2, w8, w0
     x8 = 0x82f6800 // movk w8, #0x82f, lsl #16
     x10 = ((x8 + ((x9) << 8))) // add w10, w8, w9, lsl #8
-    x9 = (ld4(m.frame, 0x27f0)) // ldr w9, [sp, #0x27f0]
+    x9 = (ld4(framePtr, 0x27f0)) // ldr w9, [sp, #0x27f0]
     x8 = 0xa6900 // movk w8, #0xa, lsl #16
     x10 = ((x10 + x8)) // add w10, w10, w8
     x8 = 0xeb020500 // movk w8, #0xeb02, lsl #16
     x10 = ((x10 ^ x8)) // eor w10, w10, w8
     x8 = ((x9 ^ x5)) & 0xffffffff // eor w8, w9, w5
-    st8(m.frame, 0x25f0, x8) // str x8, [sp, #0x25f0]
-    x0 = (ld1(m.blk, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w0, [x20, x8]
+    st8(framePtr, 0x25f0, x8) // str x8, [sp, #0x25f0]
+    x0 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w0, [x20, x8]
     x8 = 0xcd204200 // movk w8, #0xcd20, lsl #16
     x25 = ((x8 & ((x10) << 1))) // and w25, w8, w10, lsl #1
-    x7 = ld8(m.frame, 0x2418) // ldr x7, [sp, #0x2418]
+    x7 = ld8(framePtr, 0x2418) // ldr x7, [sp, #0x2418]
     x8 = 0x669021a4 // movk w8, #0x6690, lsl #16
     x10 = ((x10 + x8)) // add w10, w10, w8
     x8 = 0x4978c600 // movk w8, #0x4978, lsl #16
     x14 = ((x10 - x25)) // sub w14, w10, w25
-    x10 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x0))) // ldrb w10, [x7, x0]
+    x10 = (ld1(framePtr, x7 - frameBase + 0 + x0)) // ldrb w10, [x7, x0]
     x0 = ((x8 + ((x27) << 8))) // add w0, w8, w27, lsl #8
     x8 = 0xf3519f00 // movk w8, #0xf351, lsl #16
     x25 = ((x0 ^ x8)) // eor w25, w0, w8
-    x8 = ld8(m.frame, 0x2408) // ldr x8, [sp, #0x2408]
-    x0 = (ld1(m.frame, uint64(x8 + 0 - m.frameBase))) // ldrb w0, [x8]
+    x8 = ld8(framePtr, 0x2408) // ldr x8, [sp, #0x2408]
+    x0 = (ld1(framePtr, x8 + 0 - frameBase)) // ldrb w0, [x8]
     x8 = 0x4ce79e00 // movk w8, #0x4ce7, lsl #16
     x27 = ((x8 & ((x25) << 1))) // and w27, w8, w25, lsl #1
     x8 = 0x2673cfb2 // movk w8, #0x2673, lsl #16
     x25 = ((x25 + x8)) // add w25, w25, w8
-    x8 = ((x10 ^ x0)) // eor w8, w10, w0
-    st4(m.frame, 0x25f8, x8) // str w8, [sp, #0x25f8]
+    x8 = ((x10 ^ x0)) & 0xffffffff // eor w8, w10, w0
+    st4(framePtr, 0x25f8, x8) // str w8, [sp, #0x25f8]
     x10 = ((x8 & 0xff)) // and w10, w8, #0xff
     x8 = (0x5a) // mov w8, #0x5a
     x13 = ((x25 - x27)) // sub w13, w25, w27
     x25 = ((x8 & ((x10) << 1))) // and w25, w8, w10, lsl #1
-    x8 = ((x10 - x25)) // sub w8, w10, w25
-    x10 = (ld4(m.frame, 0x25d0)) // ldr w10, [sp, #0x25d0]
-    st4(m.frame, 0x2450, x8) // str w8, [sp, #0x2450]
+    x8 = ((x10 - x25)) & 0xffffffff // sub w8, w10, w25
+    x10 = (ld4(framePtr, 0x25d0)) // ldr w10, [sp, #0x25d0]
+    st4(framePtr, 0x2450, x8) // str w8, [sp, #0x2450]
     x8 = 0xdfea7900 // movk w8, #0xdfea, lsl #16
     x10 = ((x8 + ((x10) << 8))) // add w10, w8, w10, lsl #8
     x8 = 0xc5f00 // movk w8, #0xc, lsl #16
@@ -937,7 +986,7 @@ func arm64Block(m *arm64Mem) {
     x8 = 0x5547bf // movk w8, #0x55, lsl #16
     x10 = ((x10 + x8)) // add w10, w10, w8
     x16 = ((x10 - x25)) // sub w16, w10, w25
-    x10 = (ld4(m.frame, 0x25d8)) // ldr w10, [sp, #0x25d8]
+    x10 = (ld4(framePtr, 0x25d8)) // ldr w10, [sp, #0x25d8]
     x8 = (0xffffffffc3ec0000) // mov w8, #-0x3c140000
     x17 = ((x8 + ((x10) << 16))) // add w17, w8, w10, lsl #16
     x8 = (0xffffffffafd40000) // mov w8, #-0x502c0000
@@ -955,8 +1004,8 @@ func arm64Block(m *arm64Mem) {
     x17 = ((x17 + x8)) // add w17, w17, w8
     x8 = (0xffffffffd81e0000) // mov w8, #-0x27e20000
     x17 = ((x17 ^ x8)) // eor w17, w17, w8
-    x8 = ld8(m.frame, 0x27b0) // ldr x8, [sp, #0x27b0]
-    x25 = (ld1(m.blk, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w25, [x20, x8]
+    x8 = ld8(framePtr, 0x27b0) // ldr x8, [sp, #0x27b0]
+    x25 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w25, [x20, x8]
     x8 = (0xffffffffb4900000) // mov w8, #-0x4b700000
     x30 = ((x8 & ((x17) << 1))) // and w30, w8, w17, lsl #1
     x8 = 0x5a484d72 // movk w8, #0x5a48, lsl #16
@@ -967,128 +1016,128 @@ func arm64Block(m *arm64Mem) {
     x23 = ((x23 + x8)) // add w23, w23, w8
     x8 = 0x45f4c300 // movk w8, #0x45f4, lsl #16
     x23 = ((x23 ^ x8)) // eor w23, w23, w8
-    x8 = (ld4(m.frame, 0x21a0)) // ldr w8, [sp, #0x21a0]
+    x8 = (ld4(framePtr, 0x21a0)) // ldr w8, [sp, #0x21a0]
     x12 = ((x17 - x30)) // sub w12, w17, w30
-    x17 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x25))) // ldrb w17, [x7, x25]
+    x17 = (ld1(framePtr, x7 - frameBase + 0 + x25)) // ldrb w17, [x7, x25]
     x25 = ((x8 & ((x23) << 1))) // and w25, w8, w23, lsl #1
-    x8 = ld8(m.frame, 0x2780) // ldr x8, [sp, #0x2780]
+    x8 = ld8(framePtr, 0x2780) // ldr x8, [sp, #0x2780]
     x30 = 0x168ddc07 // movk w30, #0x168d, lsl #16
     x23 = ((x23 + x30)) // add w23, w23, w30
-    x10 = ((x17 ^ x0)) // eor w10, w17, w0
+    x10 = ((x17 ^ x0)) & 0xffffffff // eor w10, w17, w0
     x21 = ((x23 - x25)) // sub w21, w23, w25
-    x17 = (ld1(m.blk, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w17, [x20, x8]
+    x17 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w17, [x20, x8]
     x23 = ((x10 & 0xff)) // and w23, w10, #0xff
     x8 = (0x48) // mov w8, #0x48
     x25 = ((x8 & ((x23) << 1))) // and w25, w8, w23, lsl #1
-    x8 = ((x23 - x25)) // sub w8, w23, w25
-    st4(m.frame, 0x2438, x8) // str w8, [sp, #0x2438]
+    x8 = ((x23 - x25)) & 0xffffffff // sub w8, w23, w25
+    st4(framePtr, 0x2438, x8) // str w8, [sp, #0x2438]
     x8 = 0x668e8f69 // movk w8, #0x668e, lsl #16
     x1 = ((x1 ^ x8)) // eor w1, w1, w8
     x8 = 0x6d16779e // movk w8, #0x6d16, lsl #16
-    x17 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x17))) // ldrb w17, [x7, x17]
+    x17 = (ld1(framePtr, x7 - frameBase + 0 + x17)) // ldrb w17, [x7, x17]
     x25 = ((x28 ^ x8)) // eor w25, w28, w8
-    x8 = ld8(m.frame, 0x27c0) // ldr x8, [sp, #0x27c0]
-    st4(m.frame, 0x25e8, x10) // str w10, [sp, #0x25e8]
+    x8 = ld8(framePtr, 0x27c0) // ldr x8, [sp, #0x27c0]
+    st4(framePtr, 0x25e8, x10) // str w10, [sp, #0x25e8]
     x10 = ((x1 | x25)) // orr w10, w1, w25
-    x1 = ((x17 ^ x0)) // eor w1, w17, w0
-    x17 = (ld1(m.blk, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w17, [x20, x8]
-    st4(m.frame, 0x25d0, x1) // str w1, [sp, #0x25d0]
+    x1 = ((x17 ^ x0)) & 0xffffffff // eor w1, w17, w0
+    x17 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w17, [x20, x8]
+    st4(framePtr, 0x25d0, x1) // str w1, [sp, #0x25d0]
     x1 = ((x1 & 0xff)) // and w1, w1, #0xff
     x8 = 0x557527 // movk w8, #0x55, lsl #16
     x25 = ((x1 + x8)) // add w25, w1, w8
     x8 = (0x14c) // mov w8, #0x14c
     x1 = ((x8 & ((x1) << 1))) // and w1, w8, w1, lsl #1
-    x8 = ((x25 - x1)) // sub w8, w25, w1
-    st4(m.frame, 0x2440, x8) // str w8, [sp, #0x2440]
-    x8 = ld8(m.frame, 0x2760) // ldr x8, [sp, #0x2760]
-    x17 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x17))) // ldrb w17, [x7, x17]
+    x8 = ((x25 - x1)) & 0xffffffff // sub w8, w25, w1
+    st4(framePtr, 0x2440, x8) // str w8, [sp, #0x2440]
+    x8 = ld8(framePtr, 0x2760) // ldr x8, [sp, #0x2760]
+    x17 = (ld1(framePtr, x7 - frameBase + 0 + x17)) // ldrb w17, [x7, x17]
     x25 = ((x9 | 0x2)) // orr w25, w9, #2
     x9 = ((x25 ^ x5)) & 0xffffffff // eor w9, w25, w5
-    x1 = (ld1(m.blk, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w1, [x20, x8]
-    x8 = ((x17 ^ x0)) // eor w8, w17, w0
-    st4(m.frame, 0x25d8, x8) // str w8, [sp, #0x25d8]
+    x1 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w1, [x20, x8]
+    x8 = ((x17 ^ x0)) & 0xffffffff // eor w8, w17, w0
+    st4(framePtr, 0x25d8, x8) // str w8, [sp, #0x25d8]
     x25 = ((x8 & 0xff)) // and w25, w8, #0xff
     x8 = (0x152) // mov w8, #0x152
-    x1 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x1))) // ldrb w1, [x7, x1]
-    x17 = (ld1(m.blk, uint64(x20 + 0 + x9 - m.blkBase))) & 0xffffffff // ldrb w17, [x20, x9]
+    x1 = (ld1(framePtr, x7 - frameBase + 0 + x1)) // ldrb w1, [x7, x1]
+    x17 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x9 - m.blkBase))) & 0xffffffff // ldrb w17, [x20, x9]
     x28 = ((x8 & ((x25) << 1))) // and w28, w8, w25, lsl #1
     x8 = 0x594e27a9 // movk w8, #0x594e, lsl #16
     x25 = ((x25 + x8)) // add w25, w25, w8
-    x8 = ((x25 - x28)) // sub w8, w25, w28
-    st4(m.frame, 0x2470, x8) // str w8, [sp, #0x2470]
-    x28 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x17))) // ldrb w28, [x7, x17]
-    x8 = ((x1 ^ x0)) // eor w8, w1, w0
-    st4(m.frame, 0x25c0, x8) // str w8, [sp, #0x25c0]
+    x8 = ((x25 - x28)) & 0xffffffff // sub w8, w25, w28
+    st4(framePtr, 0x2470, x8) // str w8, [sp, #0x2470]
+    x28 = (ld1(framePtr, x7 - frameBase + 0 + x17)) // ldrb w28, [x7, x17]
+    x8 = ((x1 ^ x0)) & 0xffffffff // eor w8, w1, w0
+    st4(framePtr, 0x25c0, x8) // str w8, [sp, #0x25c0]
     x17 = ((x8 & 0xff)) // and w17, w8, #0xff
     x8 = (0x5e) // mov w8, #0x5e
     x1 = ((x8 & ((x17) << 1))) // and w1, w8, w17, lsl #1
-    x8 = ld8(m.frame, 0x2770) // ldr x8, [sp, #0x2770]
-    st8(m.frame, 0x2560, x9) // str x9, [sp, #0x2560]
-    x9 = ((x28 ^ x0)) // eor w9, w28, w0
+    x8 = ld8(framePtr, 0x2770) // ldr x8, [sp, #0x2770]
+    st8(framePtr, 0x2560, x9) // str x9, [sp, #0x2560]
+    x9 = ((x28 ^ x0)) & 0xffffffff // eor w9, w28, w0
     x27 = ((x17 - x1)) // sub w27, w17, w1
-    st4(m.frame, 0x25c8, x9) // str w9, [sp, #0x25c8]
+    st4(framePtr, 0x25c8, x9) // str w9, [sp, #0x25c8]
     x1 = ((x9 & 0xff)) // and w1, w9, #0xff
-    x28 = (ld1(m.blk, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w28, [x20, x8]
+    x28 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w28, [x20, x8]
     x8 = (0x150) // mov w8, #0x150
     x9 = 0x25b5b1a8 // movk w9, #0x25b5, lsl #16
     x8 = ((x8 & ((x1) << 1))) // and w8, w8, w1, lsl #1
     x1 = ((x1 + x9)) // add w1, w1, w9
-    x8 = ((x1 - x8)) // sub w8, w1, w8
-    st4(m.frame, 0x2478, x8) // str w8, [sp, #0x2478]
-    x8 = ld8(m.frame, 0x2790) // ldr x8, [sp, #0x2790]
-    x17 = (ld4(m.frame, 0x2740)) // ldr w17, [sp, #0x2740]
-    x9 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x28))) // ldrb w9, [x7, x28]
-    x1 = (ld4(m.frame, 0x24a8)) // ldr w1, [sp, #0x24a8]
-    x28 = (ld1(m.blk, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w28, [x20, x8]
+    x8 = ((x1 - x8)) & 0xffffffff // sub w8, w1, w8
+    st4(framePtr, 0x2478, x8) // str w8, [sp, #0x2478]
+    x8 = ld8(framePtr, 0x2790) // ldr x8, [sp, #0x2790]
+    x17 = (ld4(framePtr, 0x2740)) // ldr w17, [sp, #0x2740]
+    x9 = (ld1(framePtr, x7 - frameBase + 0 + x28)) // ldrb w9, [x7, x28]
+    x1 = (ld4(framePtr, 0x24a8)) // ldr w1, [sp, #0x24a8]
+    x28 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w28, [x20, x8]
     x8 = 0x678188f5 // movk w8, #0x6781, lsl #16
     x8 = ((x17 ^ x8)) // eor w8, w17, w8
     x17 = 0x318c3df2 // movk w17, #0x318c, lsl #16
-    x9 = ((x9 ^ x0)) // eor w9, w9, w0
+    x9 = ((x9 ^ x0)) & 0xffffffff // eor w9, w9, w0
     x1 = ((x1 ^ x17)) // eor w1, w1, w17
-    st4(m.frame, 0x2748, x9) // str w9, [sp, #0x2748]
+    st4(framePtr, 0x2748, x9) // str w9, [sp, #0x2748]
     x9 = ((x9 & 0xff)) // and w9, w9, #0xff
     x17 = (0x36) // mov w17, #0x36
     x8 = ((x8 | x1)) // orr w8, w8, w1
-    x1 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x28))) // ldrb w1, [x7, x28]
+    x1 = (ld1(framePtr, x7 - frameBase + 0 + x28)) // ldrb w1, [x7, x28]
     x28 = ((x17 & ((x9) << 1))) // and w28, w17, w9, lsl #1
     x17 = 0x1b2bb21b // movk w17, #0x1b2b, lsl #16
     x9 = ((x9 + x17)) // add w9, w9, w17
-    x9 = ((x9 - x28)) // sub w9, w9, w28
-    st4(m.frame, 0x24a8, x9) // str w9, [sp, #0x24a8]
-    x9 = ((x1 ^ x0)) // eor w9, w1, w0
-    st4(m.frame, 0x2740, x9) // str w9, [sp, #0x2740]
+    x9 = ((x9 - x28)) & 0xffffffff // sub w9, w9, w28
+    st4(framePtr, 0x24a8, x9) // str w9, [sp, #0x24a8]
+    x9 = ((x1 ^ x0)) & 0xffffffff // eor w9, w1, w0
+    st4(framePtr, 0x2740, x9) // str w9, [sp, #0x2740]
     x9 = ((x9 & 0xff)) // and w9, w9, #0xff
     x17 = (0x1c8) // mov w17, #0x1c8
     x1 = ((x17 & ((x9) << 1))) // and w1, w17, w9, lsl #1
     x17 = 0x7f68e0e4 // movk w17, #0x7f68, lsl #16
     x9 = ((x9 + x17)) // add w9, w9, w17
-    x17 = (ld4(m.frame, 0x2550)) // ldr w17, [sp, #0x2550]
-    x9 = ((x9 - x1)) // sub w9, w9, w1
-    st4(m.frame, 0x24a0, x9) // str w9, [sp, #0x24a0]
-    x1 = (ld4(m.frame, 0x2430)) // ldr w1, [sp, #0x2430]
+    x17 = (ld4(framePtr, 0x2550)) // ldr w17, [sp, #0x2550]
+    x9 = ((x9 - x1)) & 0xffffffff // sub w9, w9, w1
+    st4(framePtr, 0x24a0, x9) // str w9, [sp, #0x24a0]
+    x1 = (ld4(framePtr, 0x2430)) // ldr w1, [sp, #0x2430]
     x9 = 0x5810a4c // movk w9, #0x581, lsl #16
     x9 = ((x17 ^ x9)) // eor w9, w17, w9
     x17 = 0x6f998d8c // movk w17, #0x6f99, lsl #16
     x1 = ((x1 ^ x17)) // eor w1, w1, w17
     x1 = ((x9 | x1)) // orr w1, w9, w1
-    x9 = (ld4(m.frame, 0x2428)) // ldr w9, [sp, #0x2428]
+    x9 = (ld4(framePtr, 0x2428)) // ldr w9, [sp, #0x2428]
     x17 = 0x20e4f82a // movk w17, #0x20e4, lsl #16
     x9 = ((x9 ^ x11)) // eor w9, w9, w11
     x11 = 0x538aef09 // movk w11, #0x538a, lsl #16
     x26 = ((x26 ^ x11)) // eor w26, w26, w11
-    x11 = (ld4(m.frame, 0x2548)) // ldr w11, [sp, #0x2548]
+    x11 = (ld4(framePtr, 0x2548)) // ldr w11, [sp, #0x2548]
     x26 = ((x9 | x26)) // orr w26, w9, w26
     x9 = 0x62423dc6 // movk w9, #0x6242, lsl #16
     x9 = ((x11 ^ x9)) // eor w9, w11, w9
     x11 = 0x714b7e2a // movk w11, #0x714b, lsl #16
     x6 = ((x6 ^ x11)) // eor w6, w6, w11
-    x11 = (ld4(m.frame, 0x2420)) // ldr w11, [sp, #0x2420]
+    x11 = (ld4(framePtr, 0x2420)) // ldr w11, [sp, #0x2420]
     x6 = ((x6 | x9)) // orr w6, w6, w9
     x9 = 0x2fc9d1db // movk w9, #0x2fc9, lsl #16
     x9 = ((x11 ^ x9)) // eor w9, w11, w9
-    x11 = (ld4(m.frame, 0x25b0)) // ldr w11, [sp, #0x25b0]
+    x11 = (ld4(framePtr, 0x25b0)) // ldr w11, [sp, #0x25b0]
     x5 = ((x11 ^ x17)) // eor w5, w11, w17
-    x11 = (ld4(m.frame, 0x2458)) // ldr w11, [sp, #0x2458]
+    x11 = (ld4(framePtr, 0x2458)) // ldr w11, [sp, #0x2458]
     x5 = ((x5 | x9)) // orr w5, w5, w9
     x9 = 0x6a149972 // movk w9, #0x6a14, lsl #16
     x9 = ((x11 ^ x9)) // eor w9, w11, w9
@@ -1105,61 +1154,61 @@ func arm64Block(m *arm64Mem) {
     x9 = ((x22 ^ x9)) // eor w9, w22, w9
     x3 = ((x3 ^ x11)) // eor w3, w3, w11
     x3 = ((x3 | x9)) // orr w3, w3, w9
-    x9 = ld8(m.frame, 0x27d0) // ldr x9, [sp, #0x27d0]
+    x9 = ld8(framePtr, 0x27d0) // ldr x9, [sp, #0x27d0]
     x11 = 0x2561b60e // movk w11, #0x2561, lsl #16
     x2 = ((x2 ^ x11)) // eor w2, w2, w11
     x11 = 0x669021a4 // movk w11, #0x6690, lsl #16
-    x9 = (ld1(m.blk, uint64(x20 + 0 + x9 - m.blkBase))) & 0xffffffff // ldrb w9, [x20, x9]
+    x9 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x9 - m.blkBase))) & 0xffffffff // ldrb w9, [x20, x9]
     x14 = ((x14 ^ x11)) // eor w14, w14, w11
-    x11 = ld8(m.frame, 0x2758) // ldr x11, [sp, #0x2758]
-    x17 = (ld4(m.frame, 0x25a8)) // ldr w17, [sp, #0x25a8]
+    x11 = ld8(framePtr, 0x2758) // ldr x11, [sp, #0x2758]
+    x17 = (ld4(framePtr, 0x25a8)) // ldr w17, [sp, #0x25a8]
     x14 = ((x14 | x2)) // orr w14, w14, w2
-    x9 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x9))) // ldrb w9, [x7, x9]
-    x2 = (ld1(m.blk, uint64(x20 + 0 + x11 - m.blkBase))) & 0xffffffff // ldrb w2, [x20, x11]
+    x9 = (ld1(framePtr, x7 - frameBase + 0 + x9)) // ldrb w9, [x7, x9]
+    x2 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x11 - m.blkBase))) & 0xffffffff // ldrb w2, [x20, x11]
     x11 = 0x791f5969 // movk w11, #0x791f, lsl #16
     x11 = ((x17 ^ x11)) // eor w11, w17, w11
     x17 = 0x2673cfb2 // movk w17, #0x2673, lsl #16
     x13 = ((x13 ^ x17)) // eor w13, w13, w17
-    x9 = ((x9 ^ x0)) // eor w9, w9, w0
+    x9 = ((x9 ^ x0)) & 0xffffffff // eor w9, w9, w0
     x22 = ((x13 | x11)) // orr w22, w13, w11
-    x13 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x2))) // ldrb w13, [x7, x2]
-    st4(m.frame, 0x25b0, x9) // str w9, [sp, #0x25b0]
+    x13 = (ld1(framePtr, x7 - frameBase + 0 + x2)) // ldrb w13, [x7, x2]
+    st4(framePtr, 0x25b0, x9) // str w9, [sp, #0x25b0]
     x9 = ((x9 & 0xff)) & 0xffffffff // and w9, w9, #0xff
     x2 = ((x9 << 1)) // lsl w2, w9, #1
     x2 = ((x2 & 0x44444444)) // and w2, w2, #0x44444444
-    x9 = ((x9 - x2)) // sub w9, w9, w2
-    st4(m.frame, 0x2430, x9) // str w9, [sp, #0x2430]
-    x9 = ((x13 ^ x0)) // eor w9, w13, w0
-    st4(m.frame, 0x25a8, x9) // str w9, [sp, #0x25a8]
+    x9 = ((x9 - x2)) & 0xffffffff // sub w9, w9, w2
+    st4(framePtr, 0x2430, x9) // str w9, [sp, #0x2430]
+    x9 = ((x13 ^ x0)) & 0xffffffff // eor w9, w13, w0
+    st4(framePtr, 0x25a8, x9) // str w9, [sp, #0x25a8]
     x13 = ((x9 & 0xff)) & 0xffffffff // and w13, w9, #0xff
     x9 = 0x1f9041 // movk w9, #0x1f, lsl #16
     x2 = ((x9 + x13)) // add w2, w9, w13
     x13 = ((x13 << 1)) // lsl w13, w13, #1
     x13 = ((x13 & 0xffffffc3)) // and w13, w13, #0xffffffc3
-    x11 = (ld4(m.frame, 0x2568)) // ldr w11, [sp, #0x2568]
-    x9 = ((x2 - x13)) // sub w9, w2, w13
-    st4(m.frame, 0x2428, x9) // str w9, [sp, #0x2428]
+    x11 = (ld4(framePtr, 0x2568)) // ldr w11, [sp, #0x2568]
+    x9 = ((x2 - x13)) & 0xffffffff // sub w9, w2, w13
+    st4(framePtr, 0x2428, x9) // str w9, [sp, #0x2428]
     x9 = 0x711a89a2 // movk w9, #0x711a, lsl #16
     x2 = ((x11 ^ x9)) // eor w2, w11, w9
-    x11 = (ld4(m.frame, 0x2460)) // ldr w11, [sp, #0x2460]
+    x11 = (ld4(framePtr, 0x2460)) // ldr w11, [sp, #0x2460]
     x9 = 0x5547bf // movk w9, #0x55, lsl #16
     x16 = ((x16 ^ x9)) // eor w16, w16, w9
     x9 = 0xbae2a5e // movk w9, #0xbae, lsl #16
     x16 = ((x16 | x2)) // orr w16, w16, w2
     x2 = ((x11 ^ x9)) // eor w2, w11, w9
-    x11 = (ld4(m.frame, 0x2570)) // ldr w11, [sp, #0x2570]
+    x11 = (ld4(framePtr, 0x2570)) // ldr w11, [sp, #0x2570]
     x9 = 0x62f3ada1 // movk w9, #0x62f3, lsl #16
     x15 = ((x15 ^ x9)) // eor w15, w15, w9
     x9 = 0x2e512659 // movk w9, #0x2e51, lsl #16
     x15 = ((x2 | x15)) // orr w15, w2, w15
     x2 = ((x11 ^ x9)) // eor w2, w11, w9
-    x11 = (ld4(m.frame, 0x2448)) // ldr w11, [sp, #0x2448]
+    x11 = (ld4(framePtr, 0x2448)) // ldr w11, [sp, #0x2448]
     x9 = 0x5a484d72 // movk w9, #0x5a48, lsl #16
     x12 = ((x12 ^ x9)) // eor w12, w12, w9
     x9 = 0x631d5699 // movk w9, #0x631d, lsl #16
     x17 = ((x12 | x2)) // orr w17, w12, w2
     x2 = ((x11 ^ x9)) // eor w2, w11, w9
-    x9 = (ld4(m.frame, 0x2218)) // ldr w9, [sp, #0x2218]
+    x9 = (ld4(framePtr, 0x2218)) // ldr w9, [sp, #0x2218]
     x11 = ((x21 ^ x30)) // eor w11, w21, w30
     x23 = ((x11 | x2)) // orr w23, w11, w2
     x2 = ((x9 & ((x10) << 1))) // and w2, w9, w10, lsl #1
@@ -1176,12 +1225,12 @@ func arm64Block(m *arm64Mem) {
     x8 = ((x8 & ((x1) << 1))) // and w8, w8, w1, lsl #1
     x1 = ((x1 + x9)) // add w1, w1, w9
     x30 = ((x1 - x8)) // sub w30, w1, w8
-    x1 = (ld4(m.frame, 0x21c0)) // ldr w1, [sp, #0x21c0]
+    x1 = (ld4(framePtr, 0x21c0)) // ldr w1, [sp, #0x21c0]
     x8 = 0x852f8256 // movk w8, #0x852f, lsl #16
     x8 = ((x8 & ((x26) << 1))) // and w8, w8, w26, lsl #1
     x21 = ((x26 + x1)) // add w21, w26, w1
     x21 = ((x21 - x8)) // sub w21, w21, w8
-    x8 = (ld4(m.frame, 0x21b0)) // ldr w8, [sp, #0x21b0]
+    x8 = (ld4(framePtr, 0x21b0)) // ldr w8, [sp, #0x21b0]
     x9 = 0x7ffbb549 // movk w9, #0x7ffb, lsl #16
     x21 = ((x21 ^ x1)) // eor w21, w21, w1
     x8 = ((x8 & ((x6) << 1))) // and w8, w8, w6, lsl #1
@@ -1196,9 +1245,9 @@ func arm64Block(m *arm64Mem) {
     x9 = 0x5d9bbd09 // movk w9, #0x5d9b, lsl #16
     x8 = ((x8 & ((x19) << 1))) // and w8, w8, w19, lsl #1
     x5 = ((x19 + x9)) // add w5, w19, w9
-    x8 = ((x5 - x8)) // sub w8, w5, w8
-    st4(m.frame, 0x2458, x8) // str w8, [sp, #0x2458]
-    x8 = (ld4(m.frame, 0x2540)) // ldr w8, [sp, #0x2540]
+    x8 = ((x5 - x8)) & 0xffffffff // sub w8, w5, w8
+    st4(framePtr, 0x2458, x8) // str w8, [sp, #0x2458]
+    x8 = (ld4(framePtr, 0x2540)) // ldr w8, [sp, #0x2540]
     x9 = (0x50cc0000) // mov w9, #0x50cc0000
     x8 = ((x9 + ((x8) << 16))) // add w8, w9, w8, lsl #16
     x8 = ((x8 ^ x9)) // eor w8, w8, w9
@@ -1226,69 +1275,69 @@ func arm64Block(m *arm64Mem) {
     x4 = ((x8 & ((x22) << 1))) // and w4, w8, w22, lsl #1
     x8 = 0x72df936e // movk w8, #0x72df, lsl #16
     x19 = ((x22 + x8)) // add w19, w22, w8
-    x8 = (ld4(m.frame, 0x2660)) // ldr w8, [sp, #0x2660]
-    x9 = (ld4(m.frame, 0x27e0)) // ldr w9, [sp, #0x27e0]
+    x8 = (ld4(framePtr, 0x2660)) // ldr w8, [sp, #0x2660]
+    x9 = (ld4(framePtr, 0x27e0)) // ldr w9, [sp, #0x27e0]
     x28 = ((x19 - x4)) // sub w28, w19, w4
     x10 = ((x9 ^ x8)) & 0xffffffff // eor w10, w9, w8
-    x8 = (ld4(m.frame, 0x2738)) // ldr w8, [sp, #0x2738]
-    st8(m.frame, 0x2550, x10) // str x10, [sp, #0x2550]
+    x8 = (ld4(framePtr, 0x2738)) // ldr w8, [sp, #0x2738]
+    st8(framePtr, 0x2550, x10) // str x10, [sp, #0x2550]
     x4 = ((x8 + 0x1)) // add w4, w8, #1
-    x8 = (ld4(m.frame, 0x2648)) // ldr w8, [sp, #0x2648]
+    x8 = (ld4(framePtr, 0x2648)) // ldr w8, [sp, #0x2648]
     x19 = ((x8 + 0x1)) // add w19, w8, #1
-    x8 = (ld4(m.frame, 0x2640)) // ldr w8, [sp, #0x2640]
+    x8 = (ld4(framePtr, 0x2640)) // ldr w8, [sp, #0x2640]
     x22 = ((x8 + 0x1)) // add w22, w8, #1
     x8 = 0xcea057a // movk w8, #0xcea, lsl #16
     x11 = ((x4 ^ x8)) & 0xffffffff // eor w11, w4, w8
-    x8 = (ld4(m.frame, 0x2580)) // ldr w8, [sp, #0x2580]
-    st8(m.frame, 0x2540, x11) // str x11, [sp, #0x2540]
+    x8 = (ld4(framePtr, 0x2580)) // ldr w8, [sp, #0x2580]
+    st8(framePtr, 0x2540, x11) // str x11, [sp, #0x2540]
     x9 = ((x8 + 0x1)) // add w9, w8, #1
     x8 = 0x3a1c01ec // movk w8, #0x3a1c, lsl #16
     x8 = ((x22 ^ x8)) & 0xffffffff // eor w8, w22, w8
-    st8(m.frame, 0x2568, x8) // str x8, [sp, #0x2568]
-    x8 = (ld1(m.blk, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w8, [x20, x8]
-    x22 = (ld1(m.blk, uint64(x20 + 0 + x10 - m.blkBase))) & 0xffffffff // ldrb w22, [x20, x10]
+    st8(framePtr, 0x2568, x8) // str x8, [sp, #0x2568]
+    x8 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w8, [x20, x8]
+    x22 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x10 - m.blkBase))) & 0xffffffff // ldrb w22, [x20, x10]
     x10 = 0x7843a83 // movk w10, #0x784, lsl #16
-    x13 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x8))) // ldrb w13, [x7, x8]
-    x8 = ld8(m.frame, 0x2750) // ldr x8, [sp, #0x2750]
+    x13 = (ld1(framePtr, x7 - frameBase + 0 + x8)) // ldrb w13, [x7, x8]
+    x8 = ld8(framePtr, 0x2750) // ldr x8, [sp, #0x2750]
     x4 = ((x19 ^ x10)) & 0xffffffff // eor w4, w19, w10
     x10 = 0x257d397f // movk w10, #0x257d, lsl #16
     x9 = ((x9 ^ x10)) & 0xffffffff // eor w9, w9, w10
-    x8 = (ld1(m.blk, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w8, [x20, x8]
-    st8(m.frame, 0x2570, x9) // str x9, [sp, #0x2570]
-    x9 = (ld1(m.blk, uint64(x20 + 0 + x9 - m.blkBase))) & 0xffffffff // ldrb w9, [x20, x9]
-    x19 = (ld1(m.blk, uint64(x20 + 0 + x11 - m.blkBase))) & 0xffffffff // ldrb w19, [x20, x11]
-    x8 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x8))) // ldrb w8, [x7, x8]
-    x12 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x22))) // ldrb w12, [x7, x22]
-    x9 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x9))) // ldrb w9, [x7, x9]
-    x22 = (ld1(m.blk, uint64(x20 + 0 + x4 - m.blkBase))) & 0xffffffff // ldrb w22, [x20, x4]
-    x8 = ((x8 ^ x0)) // eor w8, w8, w0
-    st4(m.frame, 0x27e0, x8) // str w8, [sp, #0x27e0]
-    x8 = ((x9 ^ x0)) // eor w8, w9, w0
-    st4(m.frame, 0x2738, x8) // str w8, [sp, #0x2738]
-    x19 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x19))) // ldrb w19, [x7, x19]
+    x8 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x8 - m.blkBase))) & 0xffffffff // ldrb w8, [x20, x8]
+    st8(framePtr, 0x2570, x9) // str x9, [sp, #0x2570]
+    x9 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x9 - m.blkBase))) & 0xffffffff // ldrb w9, [x20, x9]
+    x19 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x11 - m.blkBase))) & 0xffffffff // ldrb w19, [x20, x11]
+    x8 = (ld1(framePtr, x7 - frameBase + 0 + x8)) // ldrb w8, [x7, x8]
+    x12 = (ld1(framePtr, x7 - frameBase + 0 + x22)) // ldrb w12, [x7, x22]
+    x9 = (ld1(framePtr, x7 - frameBase + 0 + x9)) // ldrb w9, [x7, x9]
+    x22 = (bld1(blkPtr, blkMax, uint64(x20 + 0 + x4 - m.blkBase))) & 0xffffffff // ldrb w22, [x20, x4]
+    x8 = ((x8 ^ x0)) & 0xffffffff // eor w8, w8, w0
+    st4(framePtr, 0x27e0, x8) // str w8, [sp, #0x27e0]
+    x8 = ((x9 ^ x0)) & 0xffffffff // eor w8, w9, w0
+    st4(framePtr, 0x2738, x8) // str w8, [sp, #0x2738]
+    x19 = (ld1(framePtr, x7 - frameBase + 0 + x19)) // ldrb w19, [x7, x19]
     x8 = 0xcf7392d6 // movk w8, #0xcf73, lsl #16
     x9 = 0x67b9c96b // movk w9, #0x67b9, lsl #16
-    x10 = (ld1(m.frame, uint64(x7 - m.frameBase + 0 + x22))) // ldrb w10, [x7, x22]
+    x10 = (ld1(framePtr, x7 - frameBase + 0 + x22)) // ldrb w10, [x7, x22]
     x8 = ((x8 & ((x16) << 1))) // and w8, w8, w16, lsl #1
     x9 = ((x16 + x9)) // add w9, w16, w9
     x8 = ((x9 - x8)) // sub w8, w9, w8
-    x9 = (ld4(m.frame, 0x2450)) // ldr w9, [sp, #0x2450]
-    x11 = ((x19 ^ x0)) // eor w11, w19, w0
-    st4(m.frame, 0x27f0, x11) // str w11, [sp, #0x27f0]
-    x19 = ((x10 ^ x0)) // eor w19, w10, w0
+    x9 = (ld4(framePtr, 0x2450)) // ldr w9, [sp, #0x2450]
+    x11 = ((x19 ^ x0)) & 0xffffffff // eor w11, w19, w0
+    st4(framePtr, 0x27f0, x11) // str w11, [sp, #0x27f0]
+    x19 = ((x10 ^ x0)) & 0xffffffff // eor w19, w10, w0
     x11 = (0x1a2d0000) // mov w11, #0x1a2d0000
     x9 = ((x11 + ((x9) << 16))) // add w9, w11, w9, lsl #16
     x10 = 0x6f762bfb // add w10, w10, #0x341
     x11 = ((x9 ^ x11)) // eor w11, w9, w11
     x10 = ((x11 | x10)) // orr w10, w11, w10
-    x20 = ((x12 ^ x0)) // eor w20, w12, w0
+    x20 = ((x12 ^ x0)) & 0xffffffff // eor w20, w12, w0
     x9 = ((x10 ^ x9)) // eor w9, w10, w9
     x10 = 0xb3212c5a // movk w10, #0xb321, lsl #16
     x12 = 0x5990962d // movk w12, #0x5990, lsl #16
     x10 = ((x10 & ((x15) << 1))) // and w10, w10, w15, lsl #1
     x12 = ((x15 + x12)) // add w12, w15, w12
-    st8(m.frame, 0x2548, x4) // str x4, [sp, #0x2548]
-    x4 = ((x13 ^ x0)) // eor w4, w13, w0
+    st8(framePtr, 0x2548, x4) // str x4, [sp, #0x2548]
+    x4 = ((x13 ^ x0)) & 0xffffffff // eor w4, w13, w0
     x10 = ((x12 - x10)) // sub w10, w12, w10
     x12 = 0xef314784 // movk w12, #0xef31, lsl #16
     x13 = 0x7798a3c2 // movk w13, #0x7798, lsl #16
@@ -1300,10 +1349,10 @@ func arm64Block(m *arm64Mem) {
     x12 = 0x7edcf440 // movk w12, #0x7edc, lsl #16
     x13 = ((x23 + x12)) // add w13, w23, w12
     x16 = ((x13 - x15)) // sub w16, w13, w15
-    x13 = (ld4(m.frame, 0x2438)) // ldr w13, [sp, #0x2438]
+    x13 = (ld4(framePtr, 0x2438)) // ldr w13, [sp, #0x2438]
     x12 = (0x69240000) // mov w12, #0x69240000
-    st4(m.frame, 0x2648, x20) // str w20, [sp, #0x2648]
-    st4(m.frame, 0x2640, x4) // str w4, [sp, #0x2640]
+    st4(framePtr, 0x2648, x20) // str w20, [sp, #0x2648]
+    st4(framePtr, 0x2640, x4) // str w4, [sp, #0x2640]
     x13 = ((x12 + ((x13) << 16))) // add w13, w12, w13, lsl #16
     x13 = ((x13 ^ x12)) // eor w13, w13, w12
     x12 = (0x6f600000) // mov w12, #0x6f600000
@@ -1311,9 +1360,9 @@ func arm64Block(m *arm64Mem) {
     x12 = 0x37b0753f // movk w12, #0x37b0, lsl #16
     x13 = ((x13 + x12)) // add w13, w13, w12
     x17 = ((x13 - x15)) // sub w17, w13, w15
-    x13 = (ld4(m.frame, 0x2440)) // ldr w13, [sp, #0x2440]
+    x13 = (ld4(framePtr, 0x2440)) // ldr w13, [sp, #0x2440]
     x12 = 0x195f7f00 // movk w12, #0x195f, lsl #16
-    st4(m.frame, 0x2580, x19) // str w19, [sp, #0x2580]
+    st4(framePtr, 0x2580, x19) // str w19, [sp, #0x2580]
     x13 = ((x12 + ((x13) << 8))) // add w13, w12, w13, lsl #8
     x12 = 0x6ed4a600 // movk w12, #0x6ed4, lsl #16
     x13 = ((x13 ^ x12)) // eor w13, w13, w12
@@ -1322,7 +1371,7 @@ func arm64Block(m *arm64Mem) {
     x12 = 0x6eeccf51 // movk w12, #0x6eec, lsl #16
     x13 = ((x13 + x12)) // add w13, w13, w12
     x0 = ((x13 - x15)) // sub w0, w13, w15
-    x13 = (ld4(m.frame, 0x2598)) // ldr w13, [sp, #0x2598]
+    x13 = (ld4(framePtr, 0x2598)) // ldr w13, [sp, #0x2598]
     x12 = 0x5e562f85 // movk w12, #0x5e56, lsl #16
     x13 = ((x13 ^ x12)) // eor w13, w13, w12
     x12 = 0x24801178 // movk w12, #0x2480, lsl #16
@@ -1335,79 +1384,79 @@ func arm64Block(m *arm64Mem) {
     x15 = ((x12 & ((x13) << 1))) // and w15, w12, w13, lsl #1
     x12 = 0x3973633e // movk w12, #0x3973, lsl #16
     x13 = ((x13 + x12)) // add w13, w13, w12
-    x12 = ((x13 - x15)) // sub w12, w13, w15
-    st4(m.frame, 0x2460, x12) // str w12, [sp, #0x2460]
+    x12 = ((x13 - x15)) & 0xffffffff // sub w12, w13, w15
+    st4(framePtr, 0x2460, x12) // str w12, [sp, #0x2460]
     x13 = ((x20 & 0xff)) & 0xffffffff // and w13, w20, #0xff
     x27 = ((x13 << 1)) // lsl w27, w13, #1
     x12 = 0x14155287 // movk w12, #0x1415, lsl #16
     x13 = ((x13 + x12)) // add w13, w13, w12
     x27 = ((x27 & 0xffffff0f)) // and w27, w27, #0xffffff0f
-    x12 = ((x13 - x27)) // sub w12, w13, w27
-    x13 = (ld4(m.frame, 0x2498)) // ldr w13, [sp, #0x2498]
-    st4(m.frame, 0x2598, x12) // str w12, [sp, #0x2598]
+    x12 = ((x13 - x27)) & 0xffffffff // sub w12, w13, w27
+    x13 = (ld4(framePtr, 0x2498)) // ldr w13, [sp, #0x2498]
+    st4(framePtr, 0x2598, x12) // str w12, [sp, #0x2598]
     x12 = 0x4f2fcfdd // movk w12, #0x4f2f, lsl #16
     x27 = ((x13 ^ x12)) // eor w27, w13, w12
     x12 = 0x26e86cf7 // movk w12, #0x26e8, lsl #16
     x2 = ((x2 ^ x12)) // eor w2, w2, w12
-    x12 = (ld4(m.frame, 0x2650)) // ldr w12, [sp, #0x2650]
-    x13 = (ld4(m.frame, 0x2490)) // ldr w13, [sp, #0x2490]
+    x12 = (ld4(framePtr, 0x2650)) // ldr w12, [sp, #0x2650]
+    x13 = (ld4(framePtr, 0x2490)) // ldr w13, [sp, #0x2490]
     x2 = ((x2 | x27)) // orr w2, w2, w27
     x15 = 0x148dc601 // movk w15, #0x148d, lsl #16
     x27 = ((x13 ^ x12)) // eor w27, w13, w12
-    x13 = (ld4(m.frame, 0x2590)) // ldr w13, [sp, #0x2590]
+    x13 = (ld4(framePtr, 0x2590)) // ldr w13, [sp, #0x2590]
     x12 = 0x712d2f76 // movk w12, #0x712d, lsl #16
     x23 = ((x30 ^ x12)) // eor w23, w30, w12
     x12 = 0x5527592f // movk w12, #0x5527, lsl #16
     x23 = ((x27 | x23)) // orr w23, w27, w23
     x27 = ((x13 ^ x12)) // eor w27, w13, w12
-    x13 = (ld4(m.frame, 0x2588)) // ldr w13, [sp, #0x2588]
+    x13 = (ld4(framePtr, 0x2588)) // ldr w13, [sp, #0x2588]
     x12 = 0x202f4eb7 // movk w12, #0x202f, lsl #16
     x27 = ((x21 | x27)) // orr w27, w21, w27
     x21 = ((x13 ^ x12)) // eor w21, w13, w12
-    x13 = (ld4(m.frame, 0x2488)) // ldr w13, [sp, #0x2488]
+    x13 = (ld4(framePtr, 0x2488)) // ldr w13, [sp, #0x2488]
     x12 = 0x7ffbb549 // movk w12, #0x7ffb, lsl #16
     x6 = ((x6 ^ x12)) // eor w6, w6, w12
     x12 = 0x1b9506f1 // movk w12, #0x1b95, lsl #16
     x30 = ((x6 | x21)) // orr w30, w6, w21
     x6 = ((x13 ^ x12)) // eor w6, w13, w12
-    x13 = (ld4(m.frame, 0x2468)) // ldr w13, [sp, #0x2468]
+    x13 = (ld4(framePtr, 0x2468)) // ldr w13, [sp, #0x2468]
     x12 = 0x6a1c4766 // movk w12, #0x6a1c, lsl #16
     x21 = ((x26 ^ x12)) // eor w21, w26, w12
     x12 = 0x54675b69 // movk w12, #0x5467, lsl #16
     x24 = ((x21 | x6)) // orr w24, w21, w6
     x6 = ((x13 ^ x12)) // eor w6, w13, w12
-    x13 = (ld4(m.frame, 0x2480)) // ldr w13, [sp, #0x2480]
+    x13 = (ld4(framePtr, 0x2480)) // ldr w13, [sp, #0x2480]
     x12 = 0x2c904af3 // movk w12, #0x2c90, lsl #16
     x5 = ((x5 ^ x12)) // eor w5, w5, w12
     x12 = 0x42f51510 // movk w12, #0x42f5, lsl #16
     x5 = ((x6 | x5)) // orr w5, w6, w5
     x6 = ((x13 ^ x12)) // eor w6, w13, w12
-    x12 = (ld4(m.frame, 0x2458)) // ldr w12, [sp, #0x2458]
+    x12 = (ld4(framePtr, 0x2458)) // ldr w12, [sp, #0x2458]
     x13 = 0x5d9bbd09 // movk w13, #0x5d9b, lsl #16
     x21 = ((x12 ^ x13)) // eor w21, w12, w13
-    x13 = (ld4(m.frame, 0x2528)) // ldr w13, [sp, #0x2528]
+    x13 = (ld4(framePtr, 0x2528)) // ldr w13, [sp, #0x2528]
     x12 = 0x337fa76c // movk w12, #0x337f, lsl #16
     x26 = ((x21 | x6)) // orr w26, w21, w6
     x6 = ((x13 ^ x12)) // eor w6, w13, w12
-    x13 = (ld4(m.frame, 0x2518)) // ldr w13, [sp, #0x2518]
+    x13 = (ld4(framePtr, 0x2518)) // ldr w13, [sp, #0x2518]
     x12 = 0x14ee089a // movk w12, #0x14ee, lsl #16
     x1 = ((x25 ^ x12)) // eor w1, w25, w12
     x12 = 0x1eb7b69e // movk w12, #0x1eb7, lsl #16
     x1 = ((x6 | x1)) // orr w1, w6, w1
     x6 = ((x13 ^ x12)) // eor w6, w13, w12
-    x13 = (ld4(m.frame, 0x2510)) // ldr w13, [sp, #0x2510]
+    x13 = (ld4(framePtr, 0x2510)) // ldr w13, [sp, #0x2510]
     x12 = 0x4b371e14 // movk w12, #0x4b37, lsl #16
     x14 = ((x14 ^ x12)) // eor w14, w14, w12
     x12 = 0x411fcede // movk w12, #0x411f, lsl #16
     x14 = ((x14 | x6)) // orr w14, w14, w6
     x6 = ((x13 ^ x12)) // eor w6, w13, w12
-    x13 = (ld4(m.frame, 0x24c8)) // ldr w13, [sp, #0x24c8]
+    x13 = (ld4(framePtr, 0x24c8)) // ldr w13, [sp, #0x24c8]
     x12 = 0x2319c368 // movk w12, #0x2319, lsl #16
     x3 = ((x3 ^ x12)) // eor w3, w3, w12
     x12 = 0x684602d8 // movk w12, #0x6846, lsl #16
     x3 = ((x3 | x6)) // orr w3, w3, w6
     x6 = ((x13 ^ x12)) // eor w6, w13, w12
-    x13 = (ld4(m.frame, 0x24b0)) // ldr w13, [sp, #0x24b0]
+    x13 = (ld4(framePtr, 0x24b0)) // ldr w13, [sp, #0x24b0]
     x12 = 0x72df936e // movk w12, #0x72df, lsl #16
     x20 = ((x28 ^ x12)) // eor w20, w28, w12
     x12 = 0xf46a1e1 // movk w12, #0xf46, lsl #16
@@ -1426,7 +1475,7 @@ func arm64Block(m *arm64Mem) {
     x8 = 0x1549a809 // movk w8, #0x1549, lsl #16
     x9 = ((x8 ^ ((x9) << 1))) // eor w9, w8, w9, lsl #1
     x11 = ((x11 + x9)) // add w11, w11, w9
-    x9 = (ld4(m.frame, 0x2428)) // ldr w9, [sp, #0x2428]
+    x9 = (ld4(framePtr, 0x2428)) // ldr w9, [sp, #0x2428]
     x8 = 0xdb19a000 // movk w8, #0xdb19, lsl #16
     x6 = ((x21 - x6)) // sub w6, w21, w6
     x9 = ((x8 + ((x9) << 8))) // add w9, w8, w9, lsl #8
@@ -1440,7 +1489,7 @@ func arm64Block(m *arm64Mem) {
     x8 = (0x28) // mov w8, #0x28
     x21 = ((x8 & ((x9) << 1))) // and w21, w8, w9, lsl #1
     x21 = ((x9 - x21)) // sub w21, w9, w21
-    x9 = (ld4(m.frame, 0x2430)) // ldr w9, [sp, #0x2430]
+    x9 = (ld4(framePtr, 0x2430)) // ldr w9, [sp, #0x2430]
     x8 = (0x43220000) // mov w8, #0x43220000
     x13 = 0x777d0dc1 // movk w13, #0x777d, lsl #16
     x9 = ((x8 + ((x9) << 16))) // add w9, w8, w9, lsl #16
@@ -1449,28 +1498,28 @@ func arm64Block(m *arm64Mem) {
     x28 = ((x8 & ((x9) << 1))) // and w28, w8, w9, lsl #1
     x8 = 0x631a8b28 // movk w8, #0x631a, lsl #16
     x9 = ((x9 + x8)) // add w9, w9, w8
-    x8 = ((x9 - x28)) // sub w8, w9, w28
-    x9 = (ld4(m.frame, 0x25b8)) // ldr w9, [sp, #0x25b8]
-    st4(m.frame, 0x2588, x8) // str w8, [sp, #0x2588]
+    x8 = ((x9 - x28)) & 0xffffffff // sub w8, w9, w28
+    x9 = (ld4(framePtr, 0x25b8)) // ldr w9, [sp, #0x25b8]
+    st4(framePtr, 0x2588, x8) // str w8, [sp, #0x2588]
     x8 = 0x5579c45 // movk w8, #0x557, lsl #16
     x28 = ((x9 ^ x8)) // eor w28, w9, w8
     x8 = 0x5990962d // movk w8, #0x5990, lsl #16
     x10 = ((x10 ^ x8)) // eor w10, w10, w8
-    x8 = (ld4(m.frame, 0x27e0)) // ldr w8, [sp, #0x27e0]
+    x8 = (ld4(framePtr, 0x27e0)) // ldr w8, [sp, #0x27e0]
     x10 = ((x10 | x28)) // orr w10, w10, w28
     x9 = 0x64ead235 // movk w9, #0x64ea, lsl #16
     x28 = ((x8 & 0xff)) // and w28, w8, #0xff
     x8 = (0x6a) // mov w8, #0x6a
     x8 = ((x8 & ((x28) << 1))) // and w8, w8, w28, lsl #1
     x28 = ((x28 + x9)) // add w28, w28, w9
-    x9 = (ld4(m.frame, 0x25a0)) // ldr w9, [sp, #0x25a0]
-    x8 = ((x28 - x8)) // sub w8, w28, w8
-    st4(m.frame, 0x25b8, x8) // str w8, [sp, #0x25b8]
+    x9 = (ld4(framePtr, 0x25a0)) // ldr w9, [sp, #0x25a0]
+    x8 = ((x28 - x8)) & 0xffffffff // sub w8, w28, w8
+    st4(framePtr, 0x25b8, x8) // str w8, [sp, #0x25b8]
     x8 = 0x67f62c9b // movk w8, #0x67f6, lsl #16
     x8 = ((x9 ^ x8)) // eor w8, w9, w8
     x9 = 0x7798a3c2 // movk w9, #0x7798, lsl #16
     x4 = ((x22 ^ x9)) // eor w4, w22, w9
-    x9 = (ld4(m.frame, 0x2578)) // ldr w9, [sp, #0x2578]
+    x9 = (ld4(framePtr, 0x2578)) // ldr w9, [sp, #0x2578]
     x4 = ((x4 | x8)) // orr w4, w4, w8
     x8 = 0x3656bbf5 // movk w8, #0x3656, lsl #16
     x8 = ((x9 ^ x8)) // eor w8, w9, w8
@@ -1487,40 +1536,40 @@ func arm64Block(m *arm64Mem) {
     x8 = ((x8 + x7)) // add w8, w8, w7
     x0 = ((x9 & ((x7) << 1))) // and w0, w9, w7, lsl #1
     x9 = ((x8 - x0)) // sub w9, w8, w0
-    x8 = (ld4(m.frame, 0x2738)) // ldr w8, [sp, #0x2738]
-    x22 = (ld4(m.frame, 0x21e0)) // ldr w22, [sp, #0x21e0]
+    x8 = (ld4(framePtr, 0x2738)) // ldr w8, [sp, #0x2738]
+    x22 = (ld4(framePtr, 0x21e0)) // ldr w22, [sp, #0x21e0]
     x25 = ((x25 ^ x15)) // eor w25, w25, w15
-    x15 = (ld4(m.frame, 0x2538)) // ldr w15, [sp, #0x2538]
+    x15 = (ld4(framePtr, 0x2538)) // ldr w15, [sp, #0x2538]
     x0 = ((x8 & 0xff)) // and w0, w8, #0xff
     x8 = (0x4e) // mov w8, #0x4e
     x7 = ((x8 & ((x0) << 1))) // and w7, w8, w0, lsl #1
     x8 = 0x18474d27 // movk w8, #0x1847, lsl #16
     x0 = ((x0 + x8)) // add w0, w0, w8
-    x8 = ((x0 - x7)) // sub w8, w0, w7
-    st4(m.frame, 0x2590, x8) // str w8, [sp, #0x2590]
-    x8 = (ld4(m.frame, 0x27f0)) // ldr w8, [sp, #0x27f0]
+    x8 = ((x0 - x7)) & 0xffffffff // sub w8, w0, w7
+    st4(framePtr, 0x2590, x8) // str w8, [sp, #0x2590]
+    x8 = (ld4(framePtr, 0x27f0)) // ldr w8, [sp, #0x27f0]
     x0 = 0xcae11a // movk w0, #0xca, lsl #16
     x11 = ((x11 + 0x1)) // add w11, w11, #1
     x7 = ((x8 & 0xff)) & 0xffffffff // and w7, w8, #0xff
     x8 = ((x7 << 1)) // lsl w8, w7, #1
     x7 = ((x7 + x13)) // add w7, w7, w13
     x8 = ((x8 & 0xffffff83)) // and w8, w8, #0xffffff83
-    x8 = ((x7 - x8)) // sub w8, w7, w8
-    st4(m.frame, 0x25a0, x8) // str w8, [sp, #0x25a0]
+    x8 = ((x7 - x8)) & 0xffffffff // sub w8, w7, w8
+    st4(framePtr, 0x25a0, x8) // str w8, [sp, #0x25a0]
     x8 = 0x4edc5d // movk w8, #0x4e, lsl #16
     x8 = ((x8 + x2)) // add w8, w8, w2
     x2 = ((x22 & ((x2) << 1))) // and w2, w22, w2, lsl #1
     x13 = 0xe5679f // movk w13, #0xe5, lsl #16
     x8 = ((x8 - x2)) // sub w8, w8, w2
     x2 = ((x13 + x23)) // add w2, w13, w23
-    x22 = (ld4(m.frame, 0x21b8)) // ldr w22, [sp, #0x21b8]
+    x22 = (ld4(framePtr, 0x21b8)) // ldr w22, [sp, #0x21b8]
     x13 = 0xcb1f3c // movk w13, #0xcb, lsl #16
     x23 = ((x13 & ((x23) << 1))) // and w23, w13, w23, lsl #1
     x13 = 0xbe09d6 // movk w13, #0xbe, lsl #16
     x23 = ((x2 - x23)) // sub w23, w2, w23
     x2 = ((x13 + x27)) // add w2, w13, w27
     x27 = ((x22 & ((x27) << 1))) // and w27, w22, w27, lsl #1
-    x22 = (ld4(m.frame, 0x2178)) // ldr w22, [sp, #0x2178]
+    x22 = (ld4(framePtr, 0x2178)) // ldr w22, [sp, #0x2178]
     x13 = 0x550c1a // movk w13, #0x55, lsl #16
     x27 = ((x2 - x27)) // sub w27, w2, w27
     x2 = ((x13 + x30)) // add w2, w13, w30
@@ -1529,7 +1578,7 @@ func arm64Block(m *arm64Mem) {
     x30 = ((x2 - x30)) // sub w30, w2, w30
     x2 = ((x13 + x24)) // add w2, w13, w24
     x24 = ((x22 & ((x24) << 1))) // and w24, w22, w24, lsl #1
-    x22 = (ld4(m.frame, 0x2170)) // ldr w22, [sp, #0x2170]
+    x22 = (ld4(framePtr, 0x2170)) // ldr w22, [sp, #0x2170]
     x7 = ((x2 - x24)) // sub w7, w2, w24
     x13 = 0xaa5e13b0 // movk w13, #0xaa5e, lsl #16
     x2 = 0x552f09d8 // movk w2, #0x552f, lsl #16
@@ -1537,22 +1586,22 @@ func arm64Block(m *arm64Mem) {
     x5 = ((x5 + x2)) // add w5, w5, w2
     x5 = ((x5 - x24)) // sub w5, w5, w24
     x24 = ((x22 & ((x26) << 1))) // and w24, w22, w26, lsl #1
-    x22 = (ld4(m.frame, 0x2150)) // ldr w22, [sp, #0x2150]
+    x22 = (ld4(framePtr, 0x2150)) // ldr w22, [sp, #0x2150]
     x13 = 0xd7f72b // movk w13, #0xd7, lsl #16
     x24 = ((x26 - x24)) // sub w24, w26, w24
     x26 = ((x13 + x1)) // add w26, w13, w1
     x1 = ((x22 & ((x1) << 1))) // and w1, w22, w1, lsl #1
-    x22 = (ld4(m.frame, 0x2140)) // ldr w22, [sp, #0x2140]
+    x22 = (ld4(framePtr, 0x2140)) // ldr w22, [sp, #0x2140]
     x13 = 0xd994e1 // movk w13, #0xd9, lsl #16
     x1 = ((x26 - x1)) // sub w1, w26, w1
     x26 = ((x13 + x14)) // add w26, w13, w14
     x14 = ((x22 & ((x14) << 1))) // and w14, w22, w14, lsl #1
-    x22 = (ld4(m.frame, 0x2130)) // ldr w22, [sp, #0x2130]
+    x22 = (ld4(framePtr, 0x2130)) // ldr w22, [sp, #0x2130]
     x13 = 0x82120e // movk w13, #0x82, lsl #16
     x14 = ((x26 - x14)) // sub w14, w26, w14
     x26 = ((x13 + x3)) // add w26, w13, w3
     x3 = ((x22 & ((x3) << 1))) // and w3, w22, w3, lsl #1
-    x22 = (ld4(m.frame, 0x2098)) // ldr w22, [sp, #0x2098]
+    x22 = (ld4(framePtr, 0x2098)) // ldr w22, [sp, #0x2098]
     x13 = 0x4e9758 // movk w13, #0x4e, lsl #16
     x3 = ((x26 - x3)) // sub w3, w26, w3
     x26 = ((x13 + x20)) // add w26, w13, w20
@@ -1571,7 +1620,7 @@ func arm64Block(m *arm64Mem) {
     x10 = ((x26 - x10)) // sub w10, w26, w10
     x26 = ((x13 + x4)) // add w26, w13, w4
     x13 = 0xcf3062 // movk w13, #0xcf, lsl #16
-    x22 = (ld4(m.frame, 0x2198)) // ldr w22, [sp, #0x2198]
+    x22 = (ld4(framePtr, 0x2198)) // ldr w22, [sp, #0x2198]
     x4 = ((x13 & ((x4) << 1))) // and w4, w13, w4, lsl #1
     x13 = 0x779181 // movk w13, #0x77, lsl #16
     x4 = ((x26 - x4)) // sub w4, w26, w4
@@ -1599,7 +1648,7 @@ func arm64Block(m *arm64Mem) {
     x6 = ((x6 ^ x2)) // eor w6, w6, w2
     x21 = ((x21 + x13)) // add w21, w21, w13
     x2 = 0xc5f32a00 // movk w2, #0xc5f3, lsl #16
-    x19 = (ld4(m.frame, 0x2470)) // ldr w19, [sp, #0x2470]
+    x19 = (ld4(framePtr, 0x2470)) // ldr w19, [sp, #0x2470]
     x0 = 0x65525538 // movk w0, #0x6552, lsl #16
     x21 = ((x21 - x25)) // sub w21, w21, w25
     x25 = ((x2 & ((x6) << 1))) // and w25, w2, w6, lsl #1
@@ -1635,7 +1684,7 @@ func arm64Block(m *arm64Mem) {
     x11 = ((x11 & ((x8) << 1))) // and w11, w11, w8, lsl #1
     x8 = ((x8 + x15)) // add w8, w8, w15
     x8 = ((x8 - x11)) // sub w8, w8, w11
-    x22 = (ld4(m.frame, 0x21a8)) // ldr w22, [sp, #0x21a8]
+    x22 = (ld4(framePtr, 0x21a8)) // ldr w22, [sp, #0x21a8]
     x11 = 0x10647300 // movk w11, #0x1064, lsl #16
     x11 = ((x11 + ((x30) << 8))) // add w11, w11, w30, lsl #8
     x0 = 0x65708d00 // movk w0, #0x6570, lsl #16
@@ -1651,7 +1700,7 @@ func arm64Block(m *arm64Mem) {
     x22 = 0xb7177400 // movk w22, #0xb717, lsl #16
     x27 = ((x22 & ((x11) << 1))) // and w27, w22, w11, lsl #1
     x15 = 0x5b8bba26 // movk w15, #0x5b8b, lsl #16
-    x22 = (ld4(m.frame, 0x2168)) // ldr w22, [sp, #0x2168]
+    x22 = (ld4(framePtr, 0x2168)) // ldr w22, [sp, #0x2168]
     x11 = ((x11 + x15)) // add w11, w11, w15
     x0 = 0x5866ac00 // movk w0, #0x5866, lsl #16
     x27 = ((x11 - x27)) // sub w27, w11, w27
@@ -1665,11 +1714,11 @@ func arm64Block(m *arm64Mem) {
     x15 = 0xeaad4a // movk w15, #0xea, lsl #16
     x11 = ((x5 + x11)) // add w11, w5, w11
     x5 = ((x15 & ((x5) << 1))) // and w5, w15, w5, lsl #1
-    x11 = ((x11 - x5)) // sub w11, w11, w5
-    st4(m.frame, 0x2578, x11) // str w11, [sp, #0x2578]
+    x11 = ((x11 - x5)) & 0xffffffff // sub w11, w11, w5
+    st4(framePtr, 0x2578, x11) // str w11, [sp, #0x2578]
     x11 = (0xffffffff97b90000) // mov w11, #-0x68470000
     x1 = ((x11 + ((x1) << 8))) // add w1, w11, w1, lsl #8
-    x5 = (ld4(m.frame, 0x2148)) // ldr w5, [sp, #0x2148]
+    x5 = (ld4(framePtr, 0x2148)) // ldr w5, [sp, #0x2148]
     x11 = 0x6fb02b00 // movk w11, #0x6fb0, lsl #16
     x1 = ((x1 ^ x11)) // eor w1, w1, w11
     x11 = 0x42a6549e // movk w11, #0x42a6, lsl #16
@@ -1702,11 +1751,11 @@ func arm64Block(m *arm64Mem) {
     x5 = ((x5 ^ x11)) // eor w5, w5, w11
     x11 = 0x77d23c00 // movk w11, #0x77d2, lsl #16
     x30 = ((x5 & x11)) // and w30, w5, w11
-    x11 = (ld4(m.frame, 0x2460)) // ldr w11, [sp, #0x2460]
+    x11 = (ld4(framePtr, 0x2460)) // ldr w11, [sp, #0x2460]
     x15 = 0x3973633e // movk w15, #0x3973, lsl #16
     x21 = ((x21 ^ x13)) // eor w21, w21, w13
     x15 = ((x11 ^ x15)) // eor w15, w11, w15
-    x11 = (ld4(m.frame, 0x2588)) // ldr w11, [sp, #0x2588]
+    x11 = (ld4(framePtr, 0x2588)) // ldr w11, [sp, #0x2588]
     x13 = 0x631a8b28 // movk w13, #0x631a, lsl #16
     x6 = ((x6 ^ x2)) // eor w6, w6, w2
     x13 = ((x11 ^ x13)) // eor w13, w11, w13
@@ -1779,9 +1828,9 @@ func arm64Block(m *arm64Mem) {
     x20 = ((x20 + x17)) // add w20, w20, w17
     x17 = ((x21 & ((x17) << 1))) // and w17, w21, w17, lsl #1
     x21 = ((x20 - x17)) // sub w21, w20, w17
-    x20 = (ld4(m.frame, 0x2478)) // ldr w20, [sp, #0x2478]
+    x20 = (ld4(framePtr, 0x2478)) // ldr w20, [sp, #0x2478]
     x17 = 0x25b5b1a8 // movk w17, #0x25b5, lsl #16
-    x23 = (ld4(m.frame, 0x2608)) // ldr w23, [sp, #0x2608]
+    x23 = (ld4(framePtr, 0x2608)) // ldr w23, [sp, #0x2608]
     x17 = ((x20 ^ x17)) // eor w17, w20, w17
     x20 = 0x3f2d05c8 // movk w20, #0x3f2d, lsl #16
     x20 = ((x25 ^ x20)) // eor w20, w25, w20
@@ -1790,40 +1839,40 @@ func arm64Block(m *arm64Mem) {
     x20 = ((x23 ^ x20)) // eor w20, w23, w20
     x23 = 0x5f25f165 // movk w23, #0x5f25, lsl #16
     x9 = ((x9 ^ x23)) // eor w9, w9, w23
-    x23 = (ld4(m.frame, 0x24e0)) // ldr w23, [sp, #0x24e0]
+    x23 = (ld4(framePtr, 0x24e0)) // ldr w23, [sp, #0x24e0]
     x9 = ((x9 | x20)) // orr w9, w9, w20
     x20 = 0x472f91cf // movk w20, #0x472f, lsl #16
     x20 = ((x23 ^ x20)) // eor w20, w23, w20
     x23 = 0x205817a0 // movk w23, #0x2058, lsl #16
     x8 = ((x8 ^ x23)) // eor w8, w8, w23
-    x23 = (ld4(m.frame, 0x24d8)) // ldr w23, [sp, #0x24d8]
+    x23 = (ld4(framePtr, 0x24d8)) // ldr w23, [sp, #0x24d8]
     x8 = ((x8 | x20)) // orr w8, w8, w20
     x20 = 0x76682dc7 // movk w20, #0x7668, lsl #16
     x20 = ((x23 ^ x20)) // eor w20, w23, w20
     x23 = 0x71a8aa03 // movk w23, #0x71a8, lsl #16
-    x25 = (ld4(m.frame, 0x2600)) // ldr w25, [sp, #0x2600]
+    x25 = (ld4(framePtr, 0x2600)) // ldr w25, [sp, #0x2600]
     x23 = ((x26 ^ x23)) // eor w23, w26, w23
     x20 = ((x23 | x20)) // orr w20, w23, w20
     x23 = 0x403cb8de // movk w23, #0x403c, lsl #16
     x23 = ((x25 ^ x23)) // eor w23, w25, w23
     x25 = 0x5b8bba26 // movk w25, #0x5b8b, lsl #16
-    x26 = (ld4(m.frame, 0x24c0)) // ldr w26, [sp, #0x24c0]
+    x26 = (ld4(framePtr, 0x24c0)) // ldr w26, [sp, #0x24c0]
     x25 = ((x27 ^ x25)) // eor w25, w27, w25
     x23 = ((x23 | x25)) // orr w23, w23, w25
     x25 = 0x50dca5cf // movk w25, #0x50dc, lsl #16
     x25 = ((x26 ^ x25)) // eor w25, w26, w25
     x24 = ((x24 ^ x22)) // eor w24, w24, w22
     x24 = ((x24 | x25)) // orr w24, w24, w25
-    x25 = (ld4(m.frame, 0x24b8)) // ldr w25, [sp, #0x24b8]
+    x25 = (ld4(framePtr, 0x24b8)) // ldr w25, [sp, #0x24b8]
     x22 = 0x6ade5d11 // movk w22, #0x6ade, lsl #16
     x14 = ((x14 ^ x0)) // eor w14, w14, w0
     x25 = ((x25 ^ x22)) // eor w25, w25, w22
     x22 = 0x42a6549e // movk w22, #0x42a6, lsl #16
     x1 = ((x1 ^ x22)) // eor w1, w1, w22
     x1 = ((x1 | x25)) // orr w1, w1, w25
-    x25 = (ld4(m.frame, 0x2530)) // ldr w25, [sp, #0x2530]
+    x25 = (ld4(framePtr, 0x2530)) // ldr w25, [sp, #0x2530]
     x22 = 0x555630f6 // movk w22, #0x5556, lsl #16
-    x0 = (ld4(m.frame, 0x2520)) // ldr w0, [sp, #0x2520]
+    x0 = (ld4(framePtr, 0x2520)) // ldr w0, [sp, #0x2520]
     x25 = ((x25 ^ x22)) // eor w25, w25, w22
     x25 = ((x14 | x25)) // orr w25, w14, w25
     x14 = 0x6636b757 // movk w14, #0x6636, lsl #16
@@ -1831,20 +1880,20 @@ func arm64Block(m *arm64Mem) {
     x0 = 0x2bc3b522 // movk w0, #0x2bc3, lsl #16
     x3 = ((x3 ^ x0)) // eor w3, w3, w0
     x3 = ((x14 | x3)) // orr w3, w14, w3
-    x14 = (ld4(m.frame, 0x2210)) // ldr w14, [sp, #0x2210]
+    x14 = (ld4(framePtr, 0x2210)) // ldr w14, [sp, #0x2210]
     x22 = 0x4bf90165 // movk w22, #0x4bf9, lsl #16
     x14 = ((x14 & ((x15) << 1))) // and w14, w14, w15, lsl #1
     x15 = ((x15 + x22)) // add w15, w15, w22
     x15 = ((x15 - x14)) // sub w15, w15, w14
     x14 = 0x42092276 // movk w14, #0x4209, lsl #16
     x0 = 0x2104913b // movk w0, #0x2104, lsl #16
-    x26 = (ld4(m.frame, 0x24f0)) // ldr w26, [sp, #0x24f0]
+    x26 = (ld4(framePtr, 0x24f0)) // ldr w26, [sp, #0x24f0]
     x14 = ((x14 & ((x13) << 1))) // and w14, w14, w13, lsl #1
     x13 = ((x13 + x0)) // add w13, w13, w0
     x13 = ((x13 - x14)) // sub w13, w13, w14
     x14 = 0x4657e30 // movk w14, #0x465, lsl #16
     x14 = ((x26 ^ x14)) // eor w14, w26, w14
-    x26 = (ld4(m.frame, 0x2628)) // ldr w26, [sp, #0x2628]
+    x26 = (ld4(framePtr, 0x2628)) // ldr w26, [sp, #0x2628]
     x12 = ((x12 ^ x30)) // eor w12, w12, w30
     x12 = ((x12 | x14)) // orr w12, w12, w14
     x14 = 0x16bafa6e // movk w14, #0x16ba, lsl #16
@@ -1852,28 +1901,28 @@ func arm64Block(m *arm64Mem) {
     x26 = 0x305fe959 // movk w26, #0x305f, lsl #16
     x10 = ((x10 ^ x26)) // eor w10, w10, w26
     x26 = ((x10 | x14)) // orr w26, w10, w14
-    x14 = (ld4(m.frame, 0x24e8)) // ldr w14, [sp, #0x24e8]
+    x14 = (ld4(framePtr, 0x24e8)) // ldr w14, [sp, #0x24e8]
     x10 = 0x242b3c70 // movk w10, #0x242b, lsl #16
     x15 = ((x15 ^ x22)) // eor w15, w15, w22
     x10 = ((x14 ^ x10)) // eor w10, w14, w10
     x14 = 0x4329b966 // movk w14, #0x4329, lsl #16
     x14 = ((x6 ^ x14)) // eor w14, w6, w14
     x6 = ((x14 | x10)) // orr w6, w14, w10
-    x14 = (ld4(m.frame, 0x2610)) // ldr w14, [sp, #0x2610]
+    x14 = (ld4(framePtr, 0x2610)) // ldr w14, [sp, #0x2610]
     x10 = 0x424f39e5 // movk w10, #0x424f, lsl #16
     x13 = ((x13 ^ x0)) // eor w13, w13, w0
     x10 = ((x14 ^ x10)) // eor w10, w14, w10
     x14 = ((x4 ^ x28)) // eor w14, w4, w28
     x4 = ((x14 | x10)) // orr w4, w14, w10
-    x14 = (ld4(m.frame, 0x25e0)) // ldr w14, [sp, #0x25e0]
+    x14 = (ld4(framePtr, 0x25e0)) // ldr w14, [sp, #0x25e0]
     x10 = 0x7fe98346 // movk w10, #0x7fe9, lsl #16
     x10 = ((x14 ^ x10)) // eor w10, w14, w10
     x14 = ((x16 ^ x11)) // eor w14, w16, w11
-    x11 = (ld4(m.frame, 0x24d0)) // ldr w11, [sp, #0x24d0]
+    x11 = (ld4(framePtr, 0x24d0)) // ldr w11, [sp, #0x24d0]
     x16 = ((x14 | x10)) // orr w16, w14, w10
     x10 = 0x184ecf33 // movk w10, #0x184e, lsl #16
     x10 = ((x11 ^ x10)) // eor w10, w11, w10
-    x11 = (ld4(m.frame, 0x24f8)) // ldr w11, [sp, #0x24f8]
+    x11 = (ld4(framePtr, 0x24f8)) // ldr w11, [sp, #0x24f8]
     x14 = ((x2 ^ x7)) // eor w14, w2, w7
     x27 = ((x14 | x10)) // orr w27, w14, w10
     x10 = 0x769d215d // movk w10, #0x769d, lsl #16
@@ -1901,9 +1950,9 @@ func arm64Block(m *arm64Mem) {
     x20 = ((x23 - x9)) // sub w20, w23, w9
     x9 = 0xd16b64fe // movk w9, #0xd16b, lsl #16
     x9 = ((x9 & ((x24) << 1))) // and w9, w9, w24, lsl #1
-    x11 = (ld4(m.frame, 0x2578)) // ldr w11, [sp, #0x2578]
-    x9 = ((x24 - x9)) // sub w9, w24, w9
-    st4(m.frame, 0x2600, x9) // str w9, [sp, #0x2600]
+    x11 = (ld4(framePtr, 0x2578)) // ldr w11, [sp, #0x2578]
+    x9 = ((x24 - x9)) & 0xffffffff // sub w9, w24, w9
+    st4(framePtr, 0x2600, x9) // str w9, [sp, #0x2600]
     x9 = 0x93de6a00 // movk w9, #0x93de, lsl #16
     x9 = ((x9 + ((x11) << 8))) // add w9, w9, w11, lsl #8
     x11 = 0xf556a500 // movk w11, #0xf556, lsl #16
@@ -1917,22 +1966,22 @@ func arm64Block(m *arm64Mem) {
     x11 = 0x17c9b571 // movk w11, #0x17c9, lsl #16
     x9 = ((x9 & ((x1) << 1))) // and w9, w9, w1, lsl #1
     x11 = ((x11 + x1)) // add w11, w11, w1
-    x9 = ((x11 - x9)) // sub w9, w11, w9
-    st4(m.frame, 0x25e0, x9) // str w9, [sp, #0x25e0]
-    x9 = (ld4(m.frame, 0x2138)) // ldr w9, [sp, #0x2138]
+    x9 = ((x11 - x9)) & 0xffffffff // sub w9, w11, w9
+    st4(framePtr, 0x25e0, x9) // str w9, [sp, #0x25e0]
+    x9 = (ld4(framePtr, 0x2138)) // ldr w9, [sp, #0x2138]
     x11 = 0x5b81a91d // movk w11, #0x5b81, lsl #16
     x1 = ((x11 + x25)) // add w1, w11, w25
     x9 = ((x9 & ((x25) << 1))) // and w9, w9, w25, lsl #1
-    x9 = ((x1 - x9)) // sub w9, w1, w9
-    st4(m.frame, 0x2610, x9) // str w9, [sp, #0x2610]
+    x9 = ((x1 - x9)) & 0xffffffff // sub w9, w1, w9
+    st4(framePtr, 0x2610, x9) // str w9, [sp, #0x2610]
     x9 = 0x1c7046f0 // movk w9, #0x1c70, lsl #16
     x9 = ((x9 & ((x3) << 1))) // and w9, w9, w3, lsl #1
-    x11 = (ld4(m.frame, 0x2598)) // ldr w11, [sp, #0x2598]
-    x9 = ((x3 - x9)) // sub w9, w3, w9
-    st4(m.frame, 0x2608, x9) // str w9, [sp, #0x2608]
+    x11 = (ld4(framePtr, 0x2598)) // ldr w11, [sp, #0x2598]
+    x9 = ((x3 - x9)) & 0xffffffff // sub w9, w3, w9
+    st4(framePtr, 0x2608, x9) // str w9, [sp, #0x2608]
     x9 = 0x14155287 // movk w9, #0x1415, lsl #16
     x9 = ((x11 ^ x9)) // eor w9, w11, w9
-    x11 = (ld4(m.frame, 0x2590)) // ldr w11, [sp, #0x2590]
+    x11 = (ld4(framePtr, 0x2590)) // ldr w11, [sp, #0x2590]
     x15 = ((x15 | x9)) // orr w15, w15, w9
     x9 = 0x18474d27 // movk w9, #0x1847, lsl #16
     x9 = ((x11 ^ x9)) // eor w9, w11, w9
@@ -1949,7 +1998,7 @@ func arm64Block(m *arm64Mem) {
     x9 = 0xeac85688 // movk w9, #0xeac8, lsl #16
     x9 = ((x9 & ((x4) << 1))) // and w9, w9, w4, lsl #1
     x3 = ((x4 - x9)) // sub w3, w4, w9
-    x9 = (ld4(m.frame, 0x2190)) // ldr w9, [sp, #0x2190]
+    x9 = (ld4(framePtr, 0x2190)) // ldr w9, [sp, #0x2190]
     x11 = 0x2cca3284 // movk w11, #0x2cca, lsl #16
     x0 = 0x75626e5f // movk w0, #0x7562, lsl #16
     x9 = ((x9 & ((x16) << 1))) // and w9, w9, w16, lsl #1
@@ -1959,12 +2008,12 @@ func arm64Block(m *arm64Mem) {
     x9 = ((x9 & ((x27) << 1))) // and w9, w9, w27, lsl #1
     x11 = 0x25faed00 // movk w11, #0x25fa, lsl #16
     x27 = ((x27 - x9)) // sub w27, w27, w9
-    x9 = ((x5 - x16)) // sub w9, w5, w16
+    x9 = ((x5 - x16)) & 0xffffffff // sub w9, w5, w16
     x16 = ((x11 + ((x21) << 8))) // add w16, w11, w21, lsl #8
     x11 = 0x6dda1300 // movk w11, #0x6dda, lsl #16
-    st4(m.frame, 0x2628, x9) // str w9, [sp, #0x2628]
+    st4(framePtr, 0x2628, x9) // str w9, [sp, #0x2628]
     x16 = ((x16 ^ x11)) // eor w16, w16, w11
-    x9 = (ld4(m.frame, 0x2558)) // ldr w9, [sp, #0x2558]
+    x9 = (ld4(framePtr, 0x2558)) // ldr w9, [sp, #0x2558]
     x11 = 0xeac4dc00 // movk w11, #0xeac4, lsl #16
     x4 = ((x11 & ((x16) << 1))) // and w4, w11, w16, lsl #1
     x16 = ((x16 + x0)) // add w16, w16, w0
@@ -1975,23 +2024,23 @@ func arm64Block(m *arm64Mem) {
     x11 = 0xad1d56 // movk w11, #0xad, lsl #16
     x4 = ((x4 | x5)) // orr w4, w4, w5
     x5 = ((x11 + x15)) // add w5, w11, w15
-    x11 = (ld4(m.frame, 0x2208)) // ldr w11, [sp, #0x2208]
-    x14 = (ld4(m.frame, 0x24a0)) // ldr w14, [sp, #0x24a0]
+    x11 = (ld4(framePtr, 0x2208)) // ldr w11, [sp, #0x2208]
+    x14 = (ld4(framePtr, 0x24a0)) // ldr w14, [sp, #0x24a0]
     x9 = 0x7f68e0e4 // movk w9, #0x7f68, lsl #16
     x15 = ((x11 & ((x15) << 1))) // and w15, w11, w15, lsl #1
     x11 = 0xdfcd76 // movk w11, #0xdf, lsl #16
     x15 = ((x5 - x15)) // sub w15, w5, w15
     x5 = ((x11 + x19)) // add w5, w11, w19
-    x11 = (ld4(m.frame, 0x21f0)) // ldr w11, [sp, #0x21f0]
+    x11 = (ld4(framePtr, 0x21f0)) // ldr w11, [sp, #0x21f0]
     x16 = ((x16 ^ x0)) // eor w16, w16, w0
     x0 = 0x51b94f18 // movk w0, #0x51b9, lsl #16
     x6 = ((x11 & ((x19) << 1))) // and w6, w11, w19, lsl #1
     x11 = 0x3d266f00 // movk w11, #0x3d26, lsl #16
     x5 = ((x5 - x6)) // sub w5, w5, w6
     x6 = ((x11 + ((x30) << 8))) // add w6, w11, w30, lsl #8
-    x11 = (ld4(m.frame, 0x21f8)) // ldr w11, [sp, #0x21f8]
+    x11 = (ld4(framePtr, 0x21f8)) // ldr w11, [sp, #0x21f8]
     x1 = 0x6b9ab88 // movk w1, #0x6b9, lsl #16
-    x22 = ld8(m.frame, 0x26f0) // ldr x22, [sp, #0x26f0]
+    x22 = ld8(framePtr, 0x26f0) // ldr x22, [sp, #0x26f0]
     x6 = ((x6 ^ x11)) // eor w6, w6, w11
     x11 = 0xfe1c8e00 // movk w11, #0xfe1c, lsl #16
     x19 = ((x11 & ((x6) << 1))) // and w19, w11, w6, lsl #1
@@ -1999,7 +2048,7 @@ func arm64Block(m *arm64Mem) {
     x6 = ((x6 + x11)) // add w6, w6, w11
     x6 = ((x6 - x19)) // sub w6, w6, w19
     x19 = ((x14 ^ x9)) // eor w19, w14, w9
-    x9 = (ld4(m.frame, 0x25a0)) // ldr w9, [sp, #0x25a0]
+    x9 = (ld4(framePtr, 0x25a0)) // ldr w9, [sp, #0x25a0]
     x19 = ((x16 | x19)) // orr w19, w16, w19
     x16 = 0xa3729f22 // movk w16, #0xa372, lsl #16
     x16 = ((x16 & ((x4) << 1))) // and w16, w16, w4, lsl #1
@@ -2015,13 +2064,13 @@ func arm64Block(m *arm64Mem) {
     x15 = ((x11 + ((x15) << 8))) // add w15, w11, w15, lsl #8
     x11 = 0x2f38d // movk w11, #2, lsl #16
     x15 = ((x15 + x11)) // add w15, w15, w11
-    x11 = (ld4(m.frame, 0x2200)) // ldr w11, [sp, #0x2200]
+    x11 = (ld4(framePtr, 0x2200)) // ldr w11, [sp, #0x2200]
     x0 = 0x69846ea3 // movk w0, #0x6984, lsl #16
-    x14 = (ld4(m.frame, 0x24a8)) // ldr w14, [sp, #0x24a8]
+    x14 = (ld4(framePtr, 0x24a8)) // ldr w14, [sp, #0x24a8]
     x15 = ((x15 ^ x11)) // eor w15, w15, w11
     x11 = 0xd735600 // movk w11, #0xd73, lsl #16
     x7 = ((x11 & ((x15) << 1))) // and w7, w11, w15, lsl #1
-    x11 = (ld4(m.frame, 0x21e8)) // ldr w11, [sp, #0x21e8]
+    x11 = (ld4(framePtr, 0x21e8)) // ldr w11, [sp, #0x21e8]
     x15 = ((x15 + x1)) // add w15, w15, w1
     x15 = ((x15 - x7)) // sub w15, w15, w7
     x17 = ((x17 + x0)) // add w17, w17, w0
@@ -2032,11 +2081,11 @@ func arm64Block(m *arm64Mem) {
     x5 = ((x5 + x11)) // add w5, w5, w11
     x11 = 0xf2524300 // movk w11, #0xf252, lsl #16
     x5 = ((x5 ^ x11)) // eor w5, w5, w11
-    x11 = (ld4(m.frame, 0x21d8)) // ldr w11, [sp, #0x21d8]
+    x11 = (ld4(framePtr, 0x21d8)) // ldr w11, [sp, #0x21d8]
     x4 = ((x4 - x7)) // sub w4, w4, w7
     x6 = ((x19 - x6)) // sub w6, w19, w6
     x7 = ((x11 & ((x5) << 1))) // and w7, w11, w5, lsl #1
-    x11 = (ld4(m.frame, 0x21d0)) // ldr w11, [sp, #0x21d0]
+    x11 = (ld4(framePtr, 0x21d0)) // ldr w11, [sp, #0x21d0]
     x0 = 0x29a9f6b6 // movk w0, #0x29a9, lsl #16
     x6 = ((x6 + x0)) // add w6, w6, w0
     x5 = ((x5 + x11)) // add w5, w5, w11
@@ -2046,7 +2095,7 @@ func arm64Block(m *arm64Mem) {
     x11 = 0x7419ec40 // movk w11, #0x7419, lsl #16
     x17 = ((x6 ^ x17)) & 0xffffffff // eor w17, w6, w17
     x6 = ((x14 ^ x9)) // eor w6, w14, w9
-    x14 = (ld4(m.frame, 0x25b8)) // ldr w14, [sp, #0x25b8]
+    x14 = (ld4(framePtr, 0x25b8)) // ldr w14, [sp, #0x25b8]
     x12 = ((x12 + x11)) // add w12, w12, w11
     x11 = 0x68a3ba7e // movk w11, #0x68a3, lsl #16
     x15 = ((x15 ^ x1)) // eor w15, w15, w1
@@ -2072,18 +2121,18 @@ func arm64Block(m *arm64Mem) {
     x5 = ((x17 >> 24)) // lsr w5, w17, #0x18
     x5 = ((x5 ^ 0x40)) & 0xffffffff // eor w5, w5, #0x40
     x11 = 0xe03670b // movk w11, #0xe03, lsl #16
-    x5 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x22, w5, uxtw #2]
+    x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
     x4 = ((x4 + x11)) // add w4, w4, w11
-    x11 = (ld4(m.frame, 0x22e8)) // ldr w11, [sp, #0x22e8]
-    x25 = ld8(m.frame, 0x2730) // ldr x25, [sp, #0x2730]
+    x11 = (ld4(framePtr, 0x22e8)) // ldr w11, [sp, #0x22e8]
+    x25 = ld8(framePtr, 0x2730) // ldr x25, [sp, #0x2730]
     x0 = (0xff) // mov w0, #0xff
     x6 = ((x0 &^ ((x8) >> 16))) & 0xffffffff // bic w6, w0, w8, lsr #16
     x15 = ((x4 ^ x15)) & 0xffffffff // eor w15, w4, w15
     x4 = ((x5 ^ x11)) // eor w4, w5, w11
-    x11 = (ld4(m.frame, 0x2748)) // ldr w11, [sp, #0x2748]
-    x9 = (ld4(m.frame, 0x2500)) // ldr w9, [sp, #0x2500]
-    x6 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x25, w6, uxtw #2]
-    x1 = ld8(m.frame, 0x26f8) // ldr x1, [sp, #0x26f8]
+    x11 = (ld4(framePtr, 0x2748)) // ldr w11, [sp, #0x2748]
+    x9 = (ld4(framePtr, 0x2500)) // ldr w9, [sp, #0x2500]
+    x6 = (ld4(framePtr, x25 - frameBase + 0 + (x6 << 2))) // ldr w6, [x25, w6, uxtw #2]
+    x1 = ld8(framePtr, 0x26f8) // ldr x1, [sp, #0x26f8]
     x7 = (x12 >> 8) & 0xff // ubfx w7, w12, #8, #8
     x5 = ((x9 ^ x11)) // eor w5, w9, w11
     x9 = (0x54) // mov w9, #0x54
@@ -2092,26 +2141,26 @@ func arm64Block(m *arm64Mem) {
     x6 = (x17 >> 16) & 0xff // ubfx w6, w17, #0x10, #8
     x9 = (0x2d) // mov w9, #0x2d
     x6 = ((x6 ^ x9)) & 0xffffffff // eor w6, w6, w9
-    x6 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x25, w6, uxtw #2]
-    x11 = (ld4(m.frame, 0x22d8)) // ldr w11, [sp, #0x22d8]
+    x6 = (ld4(framePtr, x25 - frameBase + 0 + (x6 << 2))) // ldr w6, [x25, w6, uxtw #2]
+    x11 = (ld4(framePtr, 0x22d8)) // ldr w11, [sp, #0x22d8]
     x14 = (0x56) // mov w14, #0x56
     x7 = ((x7 ^ x14)) & 0xffffffff // eor w7, w7, w14
     x21 = ((x0 &^ ((x15) >> 16))) & 0xffffffff // bic w21, w0, w15, lsr #16
-    x7 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x1, w7, uxtw #2]
+    x7 = (ld4(framePtr, x1 - frameBase + 0 + (x7 << 2))) // ldr w7, [x1, w7, uxtw #2]
     x6 = ((x6 ^ x11)) // eor w6, w6, w11
-    x11 = (ld4(m.frame, 0x2630)) // ldr w11, [sp, #0x2630]
-    x0 = (ld4(m.frame, 0x27e0)) // ldr w0, [sp, #0x27e0]
-    x23 = ld8(m.frame, 0x2710) // ldr x23, [sp, #0x2710]
+    x11 = (ld4(framePtr, 0x2630)) // ldr w11, [sp, #0x2630]
+    x0 = (ld4(framePtr, 0x27e0)) // ldr w0, [sp, #0x27e0]
+    x23 = ld8(framePtr, 0x2710) // ldr x23, [sp, #0x2710]
     x30 = (0xb) // mov w30, #0xb
     x19 = ((x30 ^ ((x15) >> 24))) & 0xffffffff // eor w19, w30, w15, lsr #24
     x5 = (x5 & 0xff) // and x5, x5, #0xff
-    x19 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x19 << 2)))) // ldr w19, [x22, w19, uxtw #2]
+    x19 = (ld4(framePtr, x22 - frameBase + 0 + (x19 << 2))) // ldr w19, [x22, w19, uxtw #2]
     x4 = ((x4 ^ x7)) // eor w4, w4, w7
     x7 = ((x11 ^ x0)) // eor w7, w11, w0
-    x11 = (ld4(m.frame, 0x27f0)) // ldr w11, [sp, #0x27f0]
-    x9 = (ld4(m.frame, 0x2508)) // ldr w9, [sp, #0x2508]
-    x5 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x23, x5, lsl #2]
-    x21 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x21 << 2)))) // ldr w21, [x25, w21, uxtw #2]
+    x11 = (ld4(framePtr, 0x27f0)) // ldr w11, [sp, #0x27f0]
+    x9 = (ld4(framePtr, 0x2508)) // ldr w9, [sp, #0x2508]
+    x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, x5, lsl #2]
+    x21 = (ld4(framePtr, x25 - frameBase + 0 + (x21 << 2))) // ldr w21, [x25, w21, uxtw #2]
     x6 = ((x6 ^ x19)) // eor w6, w6, w19
     x19 = ((x9 ^ x11)) // eor w19, w9, w11
     x11 = (0x54) // mov w11, #0x54
@@ -2123,22 +2172,22 @@ func arm64Block(m *arm64Mem) {
     x21 = ((x21 ^ x11)) & 0xffffffff // eor w21, w21, w11
     x11 = (0xa) // mov w11, #0xa
     x24 = ((x11 ^ ((x8) >> 24))) & 0xffffffff // eor w24, w11, w8, lsr #24
-    x24 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x24 << 2)))) // ldr w24, [x22, w24, uxtw #2]
-    x11 = (ld4(m.frame, 0x2258)) // ldr w11, [sp, #0x2258]
+    x24 = (ld4(framePtr, x22 - frameBase + 0 + (x24 << 2))) // ldr w24, [x22, w24, uxtw #2]
+    x11 = (ld4(framePtr, 0x2258)) // ldr w11, [sp, #0x2258]
     x12 = ((x12 >> 24)) // lsr w12, w12, #0x18
     x12 = ((x12 ^ 0x1c)) & 0xffffffff // eor w12, w12, #0x1c
-    x12 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x12 << 2)))) // ldr w12, [x22, w12, uxtw #2]
+    x12 = (ld4(framePtr, x22 - frameBase + 0 + (x12 << 2))) // ldr w12, [x22, w12, uxtw #2]
     x24 = ((x24 ^ x11)) // eor w24, w24, w11
-    x11 = (ld4(m.frame, 0x2638)) // ldr w11, [sp, #0x2638]
-    x0 = (ld4(m.frame, 0x2740)) // ldr w0, [sp, #0x2740]
+    x11 = (ld4(framePtr, 0x2638)) // ldr w11, [sp, #0x2638]
+    x0 = (ld4(framePtr, 0x2740)) // ldr w0, [sp, #0x2740]
     x7 = (x7 & 0xff) // and x7, x7, #0xff
-    x7 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x23, x7, lsl #2]
+    x7 = (ld4(framePtr, x23 - frameBase + 0 + (x7 << 2))) // ldr w7, [x23, x7, lsl #2]
     x26 = (0x54) // mov w26, #0x54
     x12 = ((x5 ^ x12)) // eor w12, w5, w12
     x5 = ((x11 ^ x0)) // eor w5, w11, w0
     x15 = (x15 >> 8) & 0xff // ubfx w15, w15, #8, #8
     x9 = (0xb9) // mov w9, #0xb9
-    x21 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x21 << 2)))) // ldr w21, [x25, w21, uxtw #2]
+    x21 = (ld4(framePtr, x25 - frameBase + 0 + (x21 << 2))) // ldr w21, [x25, w21, uxtw #2]
     x5 = ((x5 ^ x26)) & 0xffffffff // eor w5, w5, w26
     x15 = ((x15 ^ x9)) & 0xffffffff // eor w15, w15, w9
     x19 = (x19 & 0xff) // and x19, x19, #0xff
@@ -2148,13 +2197,13 @@ func arm64Block(m *arm64Mem) {
     x7 = (0x98) // mov w7, #0x98
     x8 = (x8 >> 8) & 0xff // ubfx w8, w8, #8, #8
     x9 = (0x9c) // mov w9, #0x9c
-    x15 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x15 << 2)))) // ldr w15, [x1, w15, uxtw #2]
-    x19 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x19 << 2)))) // ldr w19, [x23, x19, lsl #2]
+    x15 = (ld4(framePtr, x1 - frameBase + 0 + (x15 << 2))) // ldr w15, [x1, w15, uxtw #2]
+    x19 = (ld4(framePtr, x23 - frameBase + 0 + (x19 << 2))) // ldr w19, [x23, x19, lsl #2]
     x17 = ((x17 ^ x7)) & 0xffffffff // eor w17, w17, w7
     x8 = ((x8 ^ x9)) & 0xffffffff // eor w8, w8, w9
-    x5 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x23, x5, lsl #2]
-    x8 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x1, w8, uxtw #2]
-    x17 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x1, w17, uxtw #2]
+    x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, x5, lsl #2]
+    x8 = (ld4(framePtr, x1 - frameBase + 0 + (x8 << 2))) // ldr w8, [x1, w8, uxtw #2]
+    x17 = (ld4(framePtr, x1 - frameBase + 0 + (x17 << 2))) // ldr w17, [x1, w17, uxtw #2]
     x21 = ((x24 ^ x21)) // eor w21, w24, w21
     x15 = ((x21 ^ x15)) // eor w15, w21, w15
     x6 = ((x6 ^ x19)) // eor w6, w6, w19
@@ -2167,14 +2216,14 @@ func arm64Block(m *arm64Mem) {
     x17 = ((x26 ^ ((x4) >> 24))) & 0xffffffff // eor w17, w26, w4, lsr #24
     x6 = (x15 >> 16) & 0xff // ubfx w6, w15, #0x10, #8
     x11 = (0x67) // mov w11, #0x67
-    x17 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x22, w17, uxtw #2]
+    x17 = (ld4(framePtr, x22 - frameBase + 0 + (x17 << 2))) // ldr w17, [x22, w17, uxtw #2]
     x6 = ((x6 ^ x11)) & 0xffffffff // eor w6, w6, w11
-    x11 = (ld4(m.frame, 0x2290)) // ldr w11, [sp, #0x2290]
+    x11 = (ld4(framePtr, 0x2290)) // ldr w11, [sp, #0x2290]
     x5 = ((x8 & 0xff)) // and w5, w8, #0xff
     x9 = (0x86) // mov w9, #0x86
     x5 = ((x5 ^ x9)) & 0xffffffff // eor w5, w5, w9
-    x5 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x23, w5, uxtw #2]
-    x6 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x25, w6, uxtw #2]
+    x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, w5, uxtw #2]
+    x6 = (ld4(framePtr, x25 - frameBase + 0 + (x6 << 2))) // ldr w6, [x25, w6, uxtw #2]
     x12 = ((x12 ^ x13)) & 0xffffffff // eor w12, w12, w13
     x13 = ((x17 ^ x11)) // eor w13, w17, w11
     x17 = (x4 >> 16) & 0xff // ubfx w17, w4, #0x10, #8
@@ -2182,20 +2231,20 @@ func arm64Block(m *arm64Mem) {
     x17 = ((x17 ^ x28)) & 0xffffffff // eor w17, w17, w28
     x19 = ((x15 & 0xff)) // and w19, w15, #0xff
     x11 = (0x37) // mov w11, #0x37
-    x17 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x25, w17, uxtw #2]
+    x17 = (ld4(framePtr, x25 - frameBase + 0 + (x17 << 2))) // ldr w17, [x25, w17, uxtw #2]
     x19 = ((x19 ^ x11)) & 0xffffffff // eor w19, w19, w11
-    x11 = (ld4(m.frame, 0x2298)) // ldr w11, [sp, #0x2298]
+    x11 = (ld4(framePtr, 0x2298)) // ldr w11, [sp, #0x2298]
     x13 = ((x13 ^ x5)) // eor w13, w13, w5
     x13 = ((x13 ^ x6)) // eor w13, w13, w6
     x5 = ((x8 >> 24)) // lsr w5, w8, #0x18
     x6 = ((x15 >> 24)) // lsr w6, w15, #0x18
     x5 = ((x5 ^ 0x3f)) & 0xffffffff // eor w5, w5, #0x3f
     x6 = ((x6 ^ 0x30)) & 0xffffffff // eor w6, w6, #0x30
-    x5 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x22, w5, uxtw #2]
-    x6 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x22, w6, uxtw #2]
+    x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
+    x6 = (ld4(framePtr, x22 - frameBase + 0 + (x6 << 2))) // ldr w6, [x22, w6, uxtw #2]
     x17 = ((x17 ^ x11)) // eor w17, w17, w11
-    x11 = (ld4(m.frame, 0x2248)) // ldr w11, [sp, #0x2248]
-    x19 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x19 << 2)))) // ldr w19, [x23, w19, uxtw #2]
+    x11 = (ld4(framePtr, 0x2248)) // ldr w11, [sp, #0x2248]
+    x19 = (ld4(framePtr, x23 - frameBase + 0 + (x19 << 2))) // ldr w19, [x23, w19, uxtw #2]
     x17 = ((x17 ^ x5)) // eor w17, w17, w5
     x7 = (x12 >> 16) & 0xff // ubfx w7, w12, #0x10, #8
     x5 = ((x6 ^ x11)) // eor w5, w6, w11
@@ -2210,11 +2259,11 @@ func arm64Block(m *arm64Mem) {
     x15 = ((x15 ^ x11)) & 0xffffffff // eor w15, w15, w11
     x19 = (x12 >> 8) & 0xff // ubfx w19, w12, #8, #8
     x11 = (0xc9) // mov w11, #0xc9
-    x7 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x25, w7, uxtw #2]
+    x7 = (ld4(framePtr, x25 - frameBase + 0 + (x7 << 2))) // ldr w7, [x25, w7, uxtw #2]
     x19 = ((x19 ^ x11)) & 0xffffffff // eor w19, w19, w11
-    x19 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x19 << 2)))) // ldr w19, [x1, w19, uxtw #2]
-    x15 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x15 << 2)))) // ldr w15, [x1, w15, uxtw #2]
-    x6 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x1, w6, uxtw #2]
+    x19 = (ld4(framePtr, x1 - frameBase + 0 + (x19 << 2))) // ldr w19, [x1, w19, uxtw #2]
+    x15 = (ld4(framePtr, x1 - frameBase + 0 + (x15 << 2))) // ldr w15, [x1, w15, uxtw #2]
+    x6 = (ld4(framePtr, x1 - frameBase + 0 + (x6 << 2))) // ldr w6, [x1, w6, uxtw #2]
     x5 = ((x5 ^ x7)) // eor w5, w5, w7
     x7 = (x4 >> 8) & 0xff // ubfx w7, w4, #8, #8
     x21 = (0x65) // mov w21, #0x65
@@ -2231,13 +2280,13 @@ func arm64Block(m *arm64Mem) {
     x5 = ((x0 ^ ((x12) >> 24))) & 0xffffffff // eor w5, w0, w12, lsr #24
     x12 = ((x12 & 0xff)) // and w12, w12, #0xff
     x11 = (0x85) // mov w11, #0x85
-    x7 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x1, w7, uxtw #2]
+    x7 = (ld4(framePtr, x1 - frameBase + 0 + (x7 << 2))) // ldr w7, [x1, w7, uxtw #2]
     x4 = ((x4 ^ x19)) & 0xffffffff // eor w4, w4, w19
     x12 = ((x12 ^ x11)) & 0xffffffff // eor w12, w12, w11
-    x12 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x12 << 2)))) // ldr w12, [x23, w12, uxtw #2]
-    x5 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x22, w5, uxtw #2]
-    x4 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x23, w4, uxtw #2]
-    x8 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x25, w8, uxtw #2]
+    x12 = (ld4(framePtr, x23 - frameBase + 0 + (x12 << 2))) // ldr w12, [x23, w12, uxtw #2]
+    x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
+    x4 = (ld4(framePtr, x23 - frameBase + 0 + (x4 << 2))) // ldr w4, [x23, w4, uxtw #2]
+    x8 = (ld4(framePtr, x25 - frameBase + 0 + (x8 << 2))) // ldr w8, [x25, w8, uxtw #2]
     x10 = ((x10 ^ x7)) // eor w10, w10, w7
     x12 = ((x15 ^ x12)) & 0xffffffff // eor w12, w15, w12
     x10 = ((x10 ^ x5)) // eor w10, w10, w5
@@ -2250,9 +2299,9 @@ func arm64Block(m *arm64Mem) {
     x4 = ((x15 & 0xff)) // and w4, w15, #0xff
     x11 = (0xf9) // mov w11, #0xf9
     x4 = ((x4 ^ x11)) & 0xffffffff // eor w4, w4, w11
-    x17 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x1, w17, uxtw #2]
-    x11 = (ld4(m.frame, 0x2278)) // ldr w11, [sp, #0x2278]
-    x10 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x10 << 2)))) // ldr w10, [x22, w10, uxtw #2]
+    x17 = (ld4(framePtr, x1 - frameBase + 0 + (x17 << 2))) // ldr w17, [x1, w17, uxtw #2]
+    x11 = (ld4(framePtr, 0x2278)) // ldr w11, [sp, #0x2278]
+    x10 = (ld4(framePtr, x22 - frameBase + 0 + (x10 << 2))) // ldr w10, [x22, w10, uxtw #2]
     x5 = ((x4 << 1)) // lsl w5, w4, #1
     x5 = ((x5 & 0x44444444)) // and w5, w5, #0x44444444
     x17 = ((x17 ^ x11)) // eor w17, w17, w11
@@ -2267,14 +2316,14 @@ func arm64Block(m *arm64Mem) {
     x5 = ((x5 ^ 0x3f)) & 0xffffffff // eor w5, w5, #0x3f
     x15 = ((x15 ^ x11)) & 0xffffffff // eor w15, w15, w11
     x11 = (0x62) // mov w11, #0x62
-    x5 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x22, w5, uxtw #2]
+    x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
     x6 = ((x11 ^ ((x13) >> 24))) & 0xffffffff // eor w6, w11, w13, lsr #24
-    x11 = (ld4(m.frame, 0x22e0)) // ldr w11, [sp, #0x22e0]
-    x15 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x15 << 2)))) // ldr w15, [x25, w15, uxtw #2]
-    x6 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x22, w6, uxtw #2]
-    x17 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x1, w17, uxtw #2]
+    x11 = (ld4(framePtr, 0x22e0)) // ldr w11, [sp, #0x22e0]
+    x15 = (ld4(framePtr, x25 - frameBase + 0 + (x15 << 2))) // ldr w15, [x25, w15, uxtw #2]
+    x6 = (ld4(framePtr, x22 - frameBase + 0 + (x6 << 2))) // ldr w6, [x22, w6, uxtw #2]
+    x17 = (ld4(framePtr, x1 - frameBase + 0 + (x17 << 2))) // ldr w17, [x1, w17, uxtw #2]
     x5 = ((x5 ^ x11)) // eor w5, w5, w11
-    x11 = (ld4(m.frame, 0x22f0)) // ldr w11, [sp, #0x22f0]
+    x11 = (ld4(framePtr, 0x22f0)) // ldr w11, [sp, #0x22f0]
     x24 = (0x22) // mov w24, #0x22
     x17 = ((x5 ^ x17)) // eor w17, w5, w17
     x5 = (x13 >> 16) & 0xff // ubfx w5, w13, #0x10, #8
@@ -2285,9 +2334,9 @@ func arm64Block(m *arm64Mem) {
     x6 = ((x6 ^ x11)) & 0xffffffff // eor w6, w6, w11
     x5 = ((x5 ^ x24)) & 0xffffffff // eor w5, w5, w24
     x11 = 0xc949bc22 // movk w11, #0xc949, lsl #16
-    x5 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x25, w5, uxtw #2]
+    x5 = (ld4(framePtr, x25 - frameBase + 0 + (x5 << 2))) // ldr w5, [x25, w5, uxtw #2]
     x4 = ((x4 + x11)) // add w4, w4, w11
-    x6 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x25, w6, uxtw #2]
+    x6 = (ld4(framePtr, x25 - frameBase + 0 + (x6 << 2))) // ldr w6, [x25, w6, uxtw #2]
     x11 = 0x4be994e2 // movk w11, #0x4be9, lsl #16
     x4 = ((x4 ^ x11)) // eor w4, w4, w11
     x7 = (x8 >> 8) & 0xff // ubfx w7, w8, #8, #8
@@ -2296,7 +2345,7 @@ func arm64Block(m *arm64Mem) {
     x10 = ((x10 ^ x5)) // eor w10, w10, w5
     x5 = ((x13 & 0xff)) // and w5, w13, #0xff
     x11 = (0xb0) // mov w11, #0xb0
-    x7 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x1, w7, uxtw #2]
+    x7 = (ld4(framePtr, x1 - frameBase + 0 + (x7 << 2))) // ldr w7, [x1, w7, uxtw #2]
     x17 = ((x17 ^ x6)) // eor w17, w17, w6
     x5 = ((x5 ^ x11)) & 0xffffffff // eor w5, w5, w11
     x6 = ((x8 >> 24)) // lsr w6, w8, #0x18
@@ -2313,11 +2362,11 @@ func arm64Block(m *arm64Mem) {
     x7 = ((x7 ^ 0xf8)) & 0xffffffff // eor w7, w7, #0xf8
     x6 = ((x6 ^ 0x60)) & 0xffffffff // eor w6, w6, #0x60
     x4 = ((x4 ^ x11)) & 0xffffffff // eor w4, w4, w11
-    x5 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x23, w5, uxtw #2]
-    x7 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x23, w7, uxtw #2]
-    x6 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x22, w6, uxtw #2]
-    x8 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x23, w8, uxtw #2]
-    x4 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x23, w4, uxtw #2]
+    x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, w5, uxtw #2]
+    x7 = (ld4(framePtr, x23 - frameBase + 0 + (x7 << 2))) // ldr w7, [x23, w7, uxtw #2]
+    x6 = (ld4(framePtr, x22 - frameBase + 0 + (x6 << 2))) // ldr w6, [x22, w6, uxtw #2]
+    x8 = (ld4(framePtr, x23 - frameBase + 0 + (x8 << 2))) // ldr w8, [x23, w8, uxtw #2]
+    x4 = (ld4(framePtr, x23 - frameBase + 0 + (x4 << 2))) // ldr w4, [x23, w4, uxtw #2]
     x11 = 0x6efa31ef // movk w11, #0x6efa, lsl #16
     x8 = ((x10 ^ x8)) & 0xffffffff // eor w8, w10, w8
     x10 = ((x17 ^ x5)) & 0xffffffff // eor w10, w17, w5
@@ -2334,29 +2383,29 @@ func arm64Block(m *arm64Mem) {
     x12 = (x12 >> 16) & 0xff // ubfx w12, w12, #0x10, #8
     x13 = ((x13 ^ x9)) & 0xffffffff // eor w13, w13, w9
     x9 = (0x76) // mov w9, #0x76
-    x4 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x22, w4, uxtw #2]
+    x4 = (ld4(framePtr, x22 - frameBase + 0 + (x4 << 2))) // ldr w4, [x22, w4, uxtw #2]
     x5 = ((x5 ^ x11)) & 0xffffffff // eor w5, w5, w11
-    x11 = (ld4(m.frame, 0x2250)) // ldr w11, [sp, #0x2250]
+    x11 = (ld4(framePtr, 0x2250)) // ldr w11, [sp, #0x2250]
     x12 = ((x12 ^ x9)) & 0xffffffff // eor w12, w12, w9
-    x5 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x25, w5, uxtw #2]
-    x12 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x12 << 2)))) // ldr w12, [x25, w12, uxtw #2]
-    x13 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x13 << 2)))) // ldr w13, [x1, w13, uxtw #2]
+    x5 = (ld4(framePtr, x25 - frameBase + 0 + (x5 << 2))) // ldr w5, [x25, w5, uxtw #2]
+    x12 = (ld4(framePtr, x25 - frameBase + 0 + (x12 << 2))) // ldr w12, [x25, w12, uxtw #2]
+    x13 = (ld4(framePtr, x1 - frameBase + 0 + (x13 << 2))) // ldr w13, [x1, w13, uxtw #2]
     x4 = ((x4 ^ x11)) // eor w4, w4, w11
     x4 = ((x4 ^ x5)) // eor w4, w4, w5
     x5 = (x10 >> 8) & 0xff // ubfx w5, w10, #8, #8
     x12 = ((x17 ^ x12)) // eor w12, w17, w12
     x5 = ((x5 ^ 0xfc)) & 0xffffffff // eor w5, w5, #0xfc
     x12 = ((x12 ^ x13)) & 0xffffffff // eor w12, w12, w13
-    x5 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x1, w5, uxtw #2]
+    x5 = (ld4(framePtr, x1 - frameBase + 0 + (x5 << 2))) // ldr w5, [x1, w5, uxtw #2]
     x13 = (x8 >> 16) & 0xff // ubfx w13, w8, #0x10, #8
     x11 = (0x68) // mov w11, #0x68
     x6 = ((x12 >> 24)) // lsr w6, w12, #0x18
     x13 = ((x13 ^ x11)) & 0xffffffff // eor w13, w13, w11
     x6 = ((x6 ^ 0x7e)) & 0xffffffff // eor w6, w6, #0x7e
-    x13 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x13 << 2)))) // ldr w13, [x25, w13, uxtw #2]
+    x13 = (ld4(framePtr, x25 - frameBase + 0 + (x13 << 2))) // ldr w13, [x25, w13, uxtw #2]
     x7 = ((x12 & 0xff)) // and w7, w12, #0xff
     x11 = (0xc7) // mov w11, #0xc7
-    x6 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x22, w6, uxtw #2]
+    x6 = (ld4(framePtr, x22 - frameBase + 0 + (x6 << 2))) // ldr w6, [x22, w6, uxtw #2]
     x17 = ((x10 & 0xff)) // and w17, w10, #0xff
     x7 = ((x7 ^ x11)) & 0xffffffff // eor w7, w7, w11
     x4 = ((x4 ^ x5)) // eor w4, w4, w5
@@ -2366,22 +2415,22 @@ func arm64Block(m *arm64Mem) {
     x12 = (x12 >> 8) & 0xff // ubfx w12, w12, #8, #8
     x5 = ((x5 ^ x11)) & 0xffffffff // eor w5, w5, w11
     x11 = (0x97) // mov w11, #0x97
-    x17 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x23, w17, uxtw #2]
+    x17 = (ld4(framePtr, x23 - frameBase + 0 + (x17 << 2))) // ldr w17, [x23, w17, uxtw #2]
     x12 = ((x12 ^ x11)) & 0xffffffff // eor w12, w12, w11
     x11 = (0x5e) // mov w11, #0x5e
     x13 = ((x13 ^ x6)) // eor w13, w13, w6
-    x12 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x12 << 2)))) // ldr w12, [x1, w12, uxtw #2]
+    x12 = (ld4(framePtr, x1 - frameBase + 0 + (x12 << 2))) // ldr w12, [x1, w12, uxtw #2]
     x6 = ((x11 ^ ((x10) >> 24))) & 0xffffffff // eor w6, w11, w10, lsr #24
-    x11 = (ld4(m.frame, 0x2268)) // ldr w11, [sp, #0x2268]
+    x11 = (ld4(framePtr, 0x2268)) // ldr w11, [sp, #0x2268]
     x13 = ((x13 ^ x17)) // eor w13, w13, w17
     x17 = ((x14 ^ ((x15) >> 24))) & 0xffffffff // eor w17, w14, w15, lsr #24
-    x17 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x22, w17, uxtw #2]
-    x5 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x25, w5, uxtw #2]
+    x17 = (ld4(framePtr, x22 - frameBase + 0 + (x17 << 2))) // ldr w17, [x22, w17, uxtw #2]
+    x5 = (ld4(framePtr, x25 - frameBase + 0 + (x5 << 2))) // ldr w5, [x25, w5, uxtw #2]
     x12 = ((x12 ^ x11)) // eor w12, w12, w11
-    x11 = (ld4(m.frame, 0x1ed0)) // ldr w11, [sp, #0x1ed0]
-    x6 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x22, w6, uxtw #2]
+    x11 = (ld4(framePtr, 0x1ed0)) // ldr w11, [sp, #0x1ed0]
+    x6 = (ld4(framePtr, x22 - frameBase + 0 + (x6 << 2))) // ldr w6, [x22, w6, uxtw #2]
     x12 = ((x12 ^ x17)) // eor w12, w12, w17
-    x7 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x23, w7, uxtw #2]
+    x7 = (ld4(framePtr, x23 - frameBase + 0 + (x7 << 2))) // ldr w7, [x23, w7, uxtw #2]
     x17 = ((x5 ^ x11)) // eor w17, w5, w11
     x11 = 0x75642b44 // movk w11, #0x7564, lsl #16
     x17 = ((x17 ^ x6)) // eor w17, w17, w6
@@ -2394,9 +2443,9 @@ func arm64Block(m *arm64Mem) {
     x11 = (0x8b) // mov w11, #0x8b
     x5 = ((x5 ^ 0x10)) & 0xffffffff // eor w5, w5, #0x10
     x8 = ((x8 ^ x11)) & 0xffffffff // eor w8, w8, w11
-    x8 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x23, w8, uxtw #2]
-    x5 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x1, w5, uxtw #2]
-    x6 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x1, w6, uxtw #2]
+    x8 = (ld4(framePtr, x23 - frameBase + 0 + (x8 << 2))) // ldr w8, [x23, w8, uxtw #2]
+    x5 = (ld4(framePtr, x1 - frameBase + 0 + (x5 << 2))) // ldr w5, [x1, w5, uxtw #2]
+    x6 = (ld4(framePtr, x1 - frameBase + 0 + (x6 << 2))) // ldr w6, [x1, w6, uxtw #2]
     x4 = ((x4 ^ x7)) & 0xffffffff // eor w4, w4, w7
     x13 = ((x13 ^ x3)) // eor w13, w13, w3
     x15 = ((x15 & 0xff)) // and w15, w15, #0xff
@@ -2411,17 +2460,17 @@ func arm64Block(m *arm64Mem) {
     x10 = ((x10 ^ 0x2)) & 0xffffffff // eor w10, w10, #2
     x17 = ((x17 ^ x9)) & 0xffffffff // eor w17, w17, w9
     x6 = ((x21 ^ ((x13) >> 24))) & 0xffffffff // eor w6, w21, w13, lsr #24
-    x10 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x10 << 2)))) // ldr w10, [x25, w10, uxtw #2]
-    x15 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x15 << 2)))) // ldr w15, [x23, w15, uxtw #2]
+    x10 = (ld4(framePtr, x25 - frameBase + 0 + (x10 << 2))) // ldr w10, [x25, w10, uxtw #2]
+    x15 = (ld4(framePtr, x23 - frameBase + 0 + (x15 << 2))) // ldr w15, [x23, w15, uxtw #2]
     x3 = ((x4 & 0xff)) // and w3, w4, #0xff
     x11 = (0xaf) // mov w11, #0xaf
-    x17 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x25, w17, uxtw #2]
+    x17 = (ld4(framePtr, x25 - frameBase + 0 + (x17 << 2))) // ldr w17, [x25, w17, uxtw #2]
     x5 = (x13 >> 8) & 0xff // ubfx w5, w13, #8, #8
-    x6 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x22, w6, uxtw #2]
+    x6 = (ld4(framePtr, x22 - frameBase + 0 + (x6 << 2))) // ldr w6, [x22, w6, uxtw #2]
     x3 = ((x3 ^ x11)) & 0xffffffff // eor w3, w3, w11
     x5 = ((x5 ^ x28)) & 0xffffffff // eor w5, w5, w28
-    x3 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x23, w3, uxtw #2]
-    x5 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x1, w5, uxtw #2]
+    x3 = (ld4(framePtr, x23 - frameBase + 0 + (x3 << 2))) // ldr w3, [x23, w3, uxtw #2]
+    x5 = (ld4(framePtr, x1 - frameBase + 0 + (x5 << 2))) // ldr w5, [x1, w5, uxtw #2]
     x11 = 0x1210a39f // movk w11, #0x1210, lsl #16
     x8 = ((x8 ^ x10)) & 0xffffffff // eor w8, w8, w10
     x10 = ((x12 ^ x15)) & 0xffffffff // eor w10, w12, w15
@@ -2435,17 +2484,17 @@ func arm64Block(m *arm64Mem) {
     x3 = ((x11 ^ ((x8) >> 24))) & 0xffffffff // eor w3, w11, w8, lsr #24
     x5 = (x10 >> 16) & 0xff // ubfx w5, w10, #0x10, #8
     x11 = (0x61) // mov w11, #0x61
-    x17 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x22, w17, uxtw #2]
+    x17 = (ld4(framePtr, x22 - frameBase + 0 + (x17 << 2))) // ldr w17, [x22, w17, uxtw #2]
     x5 = ((x5 ^ x11)) & 0xffffffff // eor w5, w5, w11
-    x11 = (ld4(m.frame, 0x22a0)) // ldr w11, [sp, #0x22a0]
+    x11 = (ld4(framePtr, 0x22a0)) // ldr w11, [sp, #0x22a0]
     x2 = (x8 >> 16) & 0xff // ubfx w2, w8, #0x10, #8
     x9 = (0x9d) // mov w9, #0x9d
     x2 = ((x2 ^ x9)) & 0xffffffff // eor w2, w2, w9
-    x3 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x22, w3, uxtw #2]
-    x2 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x25, w2, uxtw #2]
-    x5 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x5 << 2)))) & 0xffffffff // ldr w5, [x25, w5, uxtw #2]
+    x3 = (ld4(framePtr, x22 - frameBase + 0 + (x3 << 2))) // ldr w3, [x22, w3, uxtw #2]
+    x2 = (ld4(framePtr, x25 - frameBase + 0 + (x2 << 2))) // ldr w2, [x25, w2, uxtw #2]
+    x5 = (ld4(framePtr, x25 - frameBase + 0 + (x5 << 2))) & 0xffffffff // ldr w5, [x25, w5, uxtw #2]
     x17 = ((x17 ^ x11)) // eor w17, w17, w11
-    x11 = (ld4(m.frame, 0x2260)) // ldr w11, [sp, #0x2260]
+    x11 = (ld4(framePtr, 0x2260)) // ldr w11, [sp, #0x2260]
     x17 = ((x17 ^ x2)) // eor w17, w17, w2
     x9 = (0x36) // mov w9, #0x36
     x7 = (0x6c) // mov w7, #0x6c
@@ -2457,13 +2506,13 @@ func arm64Block(m *arm64Mem) {
     x3 = ((x3 ^ x9)) & 0xffffffff // eor w3, w3, w9
     x6 = ((x26 ^ ((x10) >> 24))) & 0xffffffff // eor w6, w26, w10, lsr #24
     x13 = ((x13 ^ x7)) & 0xffffffff // eor w13, w13, w7
-    x3 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x25, w3, uxtw #2]
-    x11 = (ld4(m.frame, 0x1ee8)) // ldr w11, [sp, #0x1ee8]
-    x6 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x22, w6, uxtw #2]
-    x13 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x13 << 2)))) // ldr w13, [x23, w13, uxtw #2]
+    x3 = (ld4(framePtr, x25 - frameBase + 0 + (x3 << 2))) // ldr w3, [x25, w3, uxtw #2]
+    x11 = (ld4(framePtr, 0x1ee8)) // ldr w11, [sp, #0x1ee8]
+    x6 = (ld4(framePtr, x22 - frameBase + 0 + (x6 << 2))) // ldr w6, [x22, w6, uxtw #2]
+    x13 = (ld4(framePtr, x23 - frameBase + 0 + (x13 << 2))) // ldr w13, [x23, w13, uxtw #2]
     x7 = ((x10 & 0xff)) // and w7, w10, #0xff
     x7 = ((x7 ^ x0)) & 0xffffffff // eor w7, w7, w0
-    x7 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x23, w7, uxtw #2]
+    x7 = (ld4(framePtr, x23 - frameBase + 0 + (x7 << 2))) // ldr w7, [x23, w7, uxtw #2]
     x3 = ((x3 ^ x11)) // eor w3, w3, w11
     x10 = (x10 >> 8) & 0xff // ubfx w10, w10, #8, #8
     x9 = (0xd9) // mov w9, #0xd9
@@ -2473,14 +2522,14 @@ func arm64Block(m *arm64Mem) {
     x11 = (0xfa) // mov w11, #0xfa
     x10 = ((x10 ^ x9)) & 0xffffffff // eor w10, w10, w9
     x17 = ((x17 ^ x11)) & 0xffffffff // eor w17, w17, w11
-    x10 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x10 << 2)))) // ldr w10, [x1, w10, uxtw #2]
+    x10 = (ld4(framePtr, x1 - frameBase + 0 + (x10 << 2))) // ldr w10, [x1, w10, uxtw #2]
     x6 = 0xdd3cff6e // movk w6, #0xdd3c, lsl #16
     x6 = ((x6 & 0xfffffffe) | (((x5 >> 0) << 0) & 0x1)) // bfxil w6, w5, #0, #1
     x11 = 0x3bffc400 // movk w11, #0x3bff, lsl #16
     x12 = ((x12 ^ x7)) // eor w12, w12, w7
     x7 = ((x6 + x11)) // add w7, w6, w11
     x11 = 0xf679c2dc // movk w11, #0xf679, lsl #16
-    x17 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x1, w17, uxtw #2]
+    x17 = (ld4(framePtr, x1 - frameBase + 0 + (x17 << 2))) // ldr w17, [x1, w17, uxtw #2]
     x4 = (x8 >> 8) & 0xff // ubfx w4, w8, #8, #8
     x6 = ((x11 - x6)) // sub w6, w11, w6
     x10 = ((x13 ^ x10)) & 0xffffffff // eor w10, w13, w10
@@ -2492,7 +2541,7 @@ func arm64Block(m *arm64Mem) {
     x13 = ((x13 ^ x11)) // eor w13, w13, w11
     x11 = 0x79df3f00 // movk w11, #0x79df, lsl #16
     x17 = ((x3 ^ x17)) // eor w17, w3, w17
-    x8 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x23, w8, uxtw #2]
+    x8 = (ld4(framePtr, x23 - frameBase + 0 + (x8 << 2))) // ldr w8, [x23, w8, uxtw #2]
     x3 = ((x11 & ((x13) << 1))) // and w3, w11, w13, lsl #1
     x11 = 0x5f63b005 // movk w11, #0x5f63, lsl #16
     x6 = (sel(x7, x6, flZ)) // csel w6, w7, w6, eq
@@ -2521,12 +2570,12 @@ func arm64Block(m *arm64Mem) {
     x9 = (0x48) // mov w9, #0x48
     x2 = ((x24 ^ ((x8) >> 24))) & 0xffffffff // eor w2, w24, w8, lsr #24
     x11 = 0x928ddee // movk w11, #0x928, lsl #16
-    x4 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x1, w4, uxtw #2]
+    x4 = (ld4(framePtr, x1 - frameBase + 0 + (x4 << 2))) // ldr w4, [x1, w4, uxtw #2]
     x17 = ((x17 ^ x9)) & 0xffffffff // eor w17, w17, w9
-    x2 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x22, w2, uxtw #2]
+    x2 = (ld4(framePtr, x22 - frameBase + 0 + (x2 << 2))) // ldr w2, [x22, w2, uxtw #2]
     x13 = ((x13 + x11)) // add w13, w13, w11
-    x11 = (ld4(m.frame, 0x2308)) // ldr w11, [sp, #0x2308]
-    x17 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x1, w17, uxtw #2]
+    x11 = (ld4(framePtr, 0x2308)) // ldr w11, [sp, #0x2308]
+    x17 = (ld4(framePtr, x1 - frameBase + 0 + (x17 << 2))) // ldr w17, [x1, w17, uxtw #2]
     x12 = ((x12 ^ x4)) & 0xffffffff // eor w12, w12, w4
     x13 = ((x15 ^ x13)) & 0xffffffff // eor w13, w15, w13
     x15 = ((x2 ^ x11)) // eor w15, w2, w11
@@ -2542,12 +2591,12 @@ func arm64Block(m *arm64Mem) {
     x4 = (x8 >> 16) & 0xff // ubfx w4, w8, #0x10, #8
     x21 = (0xbd) // mov w21, #0xbd
     x3 = ((x3 ^ x11)) & 0xffffffff // eor w3, w3, w11
-    x17 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x23, w17, uxtw #2]
+    x17 = (ld4(framePtr, x23 - frameBase + 0 + (x17 << 2))) // ldr w17, [x23, w17, uxtw #2]
     x4 = ((x4 ^ x21)) & 0xffffffff // eor w4, w4, w21
-    x11 = (ld4(m.frame, 0x2280)) // ldr w11, [sp, #0x2280]
-    x4 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x25, w4, uxtw #2]
-    x3 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x1, w3, uxtw #2]
-    x2 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x25, w2, uxtw #2]
+    x11 = (ld4(framePtr, 0x2280)) // ldr w11, [sp, #0x2280]
+    x4 = (ld4(framePtr, x25 - frameBase + 0 + (x4 << 2))) // ldr w4, [x25, w4, uxtw #2]
+    x3 = (ld4(framePtr, x1 - frameBase + 0 + (x3 << 2))) // ldr w3, [x1, w3, uxtw #2]
+    x2 = (ld4(framePtr, x25 - frameBase + 0 + (x2 << 2))) // ldr w2, [x25, w2, uxtw #2]
     x17 = ((x17 ^ x11)) // eor w17, w17, w11
     x9 = (0x79) // mov w9, #0x79
     x17 = ((x17 ^ x4)) // eor w17, w17, w4
@@ -2565,12 +2614,12 @@ func arm64Block(m *arm64Mem) {
     x2 = ((x2 ^ 0x1e)) & 0xffffffff // eor w2, w2, #0x1e
     x4 = ((x4 ^ x9)) & 0xffffffff // eor w4, w4, w9
     x13 = ((x13 ^ x11)) & 0xffffffff // eor w13, w13, w11
-    x5 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x22, w5, uxtw #2]
-    x2 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x23, w2, uxtw #2]
-    x3 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x25, w3, uxtw #2]
-    x13 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x13 << 2)))) // ldr w13, [x23, w13, uxtw #2]
-    x4 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x1, w4, uxtw #2]
-    x11 = (ld4(m.frame, 0x2310)) // ldr w11, [sp, #0x2310]
+    x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
+    x2 = (ld4(framePtr, x23 - frameBase + 0 + (x2 << 2))) // ldr w2, [x23, w2, uxtw #2]
+    x3 = (ld4(framePtr, x25 - frameBase + 0 + (x3 << 2))) // ldr w3, [x25, w3, uxtw #2]
+    x13 = (ld4(framePtr, x23 - frameBase + 0 + (x13 << 2))) // ldr w13, [x23, w13, uxtw #2]
+    x4 = (ld4(framePtr, x1 - frameBase + 0 + (x4 << 2))) // ldr w4, [x1, w4, uxtw #2]
+    x11 = (ld4(framePtr, 0x2310)) // ldr w11, [sp, #0x2310]
     x17 = ((x17 ^ x5)) & 0xffffffff // eor w17, w17, w5
     x5 = ((x19 ^ ((x10) >> 24))) & 0xffffffff // eor w5, w19, w10, lsr #24
     x13 = ((x15 ^ x13)) & 0xffffffff // eor w13, w15, w13
@@ -2578,20 +2627,20 @@ func arm64Block(m *arm64Mem) {
     x2 = ((x3 ^ x11)) // eor w2, w3, w11
     x8 = (x8 >> 8) & 0xff // ubfx w8, w8, #8, #8
     x11 = (0x44) // mov w11, #0x44
-    x5 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x22, w5, uxtw #2]
+    x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
     x3 = ((x12 >> 24)) // lsr w3, w12, #0x18
     x12 = ((x12 & 0xff)) // and w12, w12, #0xff
     x9 = (0xb7) // mov w9, #0xb7
     x8 = ((x8 ^ x11)) & 0xffffffff // eor w8, w8, w11
     x12 = ((x12 ^ x9)) & 0xffffffff // eor w12, w12, w9
-    x8 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x1, w8, uxtw #2]
+    x8 = (ld4(framePtr, x1 - frameBase + 0 + (x8 << 2))) // ldr w8, [x1, w8, uxtw #2]
     x10 = (x10 >> 16) & 0xff // ubfx w10, w10, #0x10, #8
     x3 = ((x3 ^ 0x2)) & 0xffffffff // eor w3, w3, #2
-    x12 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x12 << 2)))) // ldr w12, [x23, w12, uxtw #2]
+    x12 = (ld4(framePtr, x23 - frameBase + 0 + (x12 << 2))) // ldr w12, [x23, w12, uxtw #2]
     x10 = ((x10 ^ 0xfe)) & 0xffffffff // eor w10, w10, #0xfe
-    x3 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x22, w3, uxtw #2]
+    x3 = (ld4(framePtr, x22 - frameBase + 0 + (x3 << 2))) // ldr w3, [x22, w3, uxtw #2]
     x2 = ((x2 ^ x5)) // eor w2, w2, w5
-    x10 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x10 << 2)))) // ldr w10, [x25, w10, uxtw #2]
+    x10 = (ld4(framePtr, x25 - frameBase + 0 + (x10 << 2))) // ldr w10, [x25, w10, uxtw #2]
     x8 = ((x2 ^ x8)) // eor w8, w2, w8
     x11 = 0x67d16d24 // movk w11, #0x67d1, lsl #16
     x8 = ((x8 ^ x12)) & 0xffffffff // eor w8, w8, w12
@@ -2612,12 +2661,12 @@ func arm64Block(m *arm64Mem) {
     x3 = ((x3 ^ x30)) & 0xffffffff // eor w3, w3, w30
     x4 = ((x4 ^ x11)) & 0xffffffff // eor w4, w4, w11
     x5 = ((x28 ^ ((x8) >> 24))) & 0xffffffff // eor w5, w28, w8, lsr #24
-    x15 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x15 << 2)))) // ldr w15, [x22, w15, uxtw #2]
-    x12 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x12 << 2)))) // ldr w12, [x23, w12, uxtw #2]
-    x2 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x22, w2, uxtw #2]
-    x3 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x1, w3, uxtw #2]
-    x4 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x25, w4, uxtw #2]
-    x5 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x22, w5, uxtw #2]
+    x15 = (ld4(framePtr, x22 - frameBase + 0 + (x15 << 2))) // ldr w15, [x22, w15, uxtw #2]
+    x12 = (ld4(framePtr, x23 - frameBase + 0 + (x12 << 2))) // ldr w12, [x23, w12, uxtw #2]
+    x2 = (ld4(framePtr, x22 - frameBase + 0 + (x2 << 2))) // ldr w2, [x22, w2, uxtw #2]
+    x3 = (ld4(framePtr, x1 - frameBase + 0 + (x3 << 2))) // ldr w3, [x1, w3, uxtw #2]
+    x4 = (ld4(framePtr, x25 - frameBase + 0 + (x4 << 2))) // ldr w4, [x25, w4, uxtw #2]
+    x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
     x9 = ((x10 ^ x9)) & 0xffffffff // eor w9, w10, w9
     x13 = ((x13 & 0xff)) // and w13, w13, #0xff
     x26 = (0x96) // mov w26, #0x96
@@ -2630,11 +2679,11 @@ func arm64Block(m *arm64Mem) {
     x4 = ((x9 & 0xff)) // and w4, w9, #0xff
     x5 = ((x11 ^ ((x9) >> 24))) & 0xffffffff // eor w5, w11, w9, lsr #24
     x2 = ((x2 ^ 0x80)) & 0xffffffff // eor w2, w2, #0x80
-    x13 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x13 << 2)))) // ldr w13, [x23, w13, uxtw #2]
+    x13 = (ld4(framePtr, x23 - frameBase + 0 + (x13 << 2))) // ldr w13, [x23, w13, uxtw #2]
     x4 = ((x4 ^ 0xc)) & 0xffffffff // eor w4, w4, #0xc
-    x5 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x22, w5, uxtw #2]
-    x4 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x23, w4, uxtw #2]
-    x2 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x1, w2, uxtw #2]
+    x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
+    x4 = (ld4(framePtr, x23 - frameBase + 0 + (x4 << 2))) // ldr w4, [x23, w4, uxtw #2]
+    x2 = (ld4(framePtr, x1 - frameBase + 0 + (x2 << 2))) // ldr w2, [x1, w2, uxtw #2]
     x3 = (x9 >> 16) & 0xff // ubfx w3, w9, #0x10, #8
     x13 = ((x13 ^ x5)) // eor w13, w13, w5
     x0 = (0x83) // mov w0, #0x83
@@ -2644,15 +2693,15 @@ func arm64Block(m *arm64Mem) {
     x11 = (0x6d) // mov w11, #0x6d
     x3 = ((x3 ^ x0)) & 0xffffffff // eor w3, w3, w0
     x13 = ((x13 ^ x11)) & 0xffffffff // eor w13, w13, w11
-    x3 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x25, w3, uxtw #2]
-    x13 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x13 << 2)))) // ldr w13, [x25, w13, uxtw #2]
+    x3 = (ld4(framePtr, x25 - frameBase + 0 + (x3 << 2))) // ldr w3, [x25, w3, uxtw #2]
+    x13 = (ld4(framePtr, x25 - frameBase + 0 + (x13 << 2))) // ldr w13, [x25, w13, uxtw #2]
     x2 = (x8 >> 8) & 0xff // ubfx w2, w8, #8, #8
     x2 = ((x2 ^ 0x10)) & 0xffffffff // eor w2, w2, #0x10
     x10 = ((x3 ^ x10)) // eor w10, w3, w10
     x13 = ((x12 ^ x13)) // eor w13, w12, w13
-    x12 = (ld4(m.frame, 0x22c8)) // ldr w12, [sp, #0x22c8]
-    x3 = (ld4(m.frame, 0x2320)) // ldr w3, [sp, #0x2320]
-    x2 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x1, w2, uxtw #2]
+    x12 = (ld4(framePtr, 0x22c8)) // ldr w12, [sp, #0x22c8]
+    x3 = (ld4(framePtr, 0x2320)) // ldr w3, [sp, #0x2320]
+    x2 = (ld4(framePtr, x1 - frameBase + 0 + (x2 << 2))) // ldr w2, [x1, w2, uxtw #2]
     x9 = (x9 >> 8) & 0xff // ubfx w9, w9, #8, #8
     x12 = ((x10 ^ x12)) // eor w12, w10, w12
     x10 = ((x10 ^ x3)) // eor w10, w10, w3
@@ -2660,17 +2709,17 @@ func arm64Block(m *arm64Mem) {
     x2 = ((x10 ^ x2)) & 0xffffffff // eor w2, w10, w2
     x10 = (0xcb) // mov w10, #0xcb
     x9 = ((x9 ^ x10)) & 0xffffffff // eor w9, w9, w10
-    x3 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x9 << 2)))) // ldr w3, [x1, w9, uxtw #2]
+    x3 = (ld4(framePtr, x1 - frameBase + 0 + (x9 << 2))) // ldr w3, [x1, w9, uxtw #2]
     x9 = (x17 >> 16) & 0xff // ubfx w9, w17, #0x10, #8
     x9 = ((x9 ^ x0)) & 0xffffffff // eor w9, w9, w0
-    x10 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x9 << 2)))) // ldr w10, [x25, w9, uxtw #2]
+    x10 = (ld4(framePtr, x25 - frameBase + 0 + (x9 << 2))) // ldr w10, [x25, w9, uxtw #2]
     x9 = ((x3 & 0x4000000)) // and w9, w3, #0x4000000
     x17 = 0x7fb22dbe // movk w17, #0x7fb2, lsl #16
     x17 = ((x9 ^ x17)) // eor w17, w9, w17
     x17 = ((x17 + ((x9) << 1))) // add w17, w17, w9, lsl #1
-    x9 = (ld4(m.frame, 0x1ed8)) // ldr w9, [sp, #0x1ed8]
-    x5 = (ld4(m.frame, 0x2270)) // ldr w5, [sp, #0x2270]
-    x14 = (ld4(m.frame, 0x2600)) // ldr w14, [sp, #0x2600]
+    x9 = (ld4(framePtr, 0x1ed8)) // ldr w9, [sp, #0x1ed8]
+    x5 = (ld4(framePtr, 0x2270)) // ldr w5, [sp, #0x2270]
+    x14 = (ld4(framePtr, 0x2600)) // ldr w14, [sp, #0x2600]
     x8 = ((x8 & 0xff)) // and w8, w8, #0xff
     x9 = ((x4 ^ x9)) // eor w9, w4, w9
     x4 = ((x4 ^ x5)) // eor w4, w4, w5
@@ -2683,20 +2732,20 @@ func arm64Block(m *arm64Mem) {
     x8 = ((x8 ^ x16)) & 0xffffffff // eor w8, w8, w16
     x10 = ((x10 ^ x13)) & 0xffffffff // eor w10, w10, w13
     x13 = ((x14 ^ x13)) & 0xffffffff // eor w13, w14, w13
-    x14 = (ld4(m.frame, 0x22a8)) // ldr w14, [sp, #0x22a8]
-    x8 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x23, w8, uxtw #2]
+    x14 = (ld4(framePtr, 0x22a8)) // ldr w14, [sp, #0x22a8]
+    x8 = (ld4(framePtr, x23 - frameBase + 0 + (x8 << 2))) // ldr w8, [x23, w8, uxtw #2]
     x16 = ((x3 & 0xfbffffff)) // and w16, w3, #0xfbffffff
     x14 = ((x15 ^ x14)) // eor w14, w15, w14
     x14 = ((x14 ^ x8)) // eor w14, w14, w8
     x14 = ((x14 ^ x3)) & 0xffffffff // eor w14, w14, w3
-    x3 = (ld4(m.frame, 0x2160)) // ldr w3, [sp, #0x2160]
+    x3 = (ld4(framePtr, 0x2160)) // ldr w3, [sp, #0x2160]
     x5 = 0x804dd242 // movk w5, #0x804d, lsl #16
     x5 = ((x17 + x5)) // add w5, w17, w5
     x16 = ((x16 ^ x3)) // eor w16, w16, w3
     x3 = 0x1793eb24 // movk w3, #0x1793, lsl #16
     x3 = ((x3 & ((x16) << 1))) // and w3, w3, w16, lsl #1
     x16 = ((x16 - x3)) // sub w16, w16, w3
-    x3 = (ld4(m.frame, 0x2300)) // ldr w3, [sp, #0x2300]
+    x3 = (ld4(framePtr, 0x2300)) // ldr w3, [sp, #0x2300]
     x6 = 0x33bf172 // movk w6, #0x33b, lsl #16
     x7 = (x9 >> 8) & 0xff // ubfx w7, w9, #8, #8
     x19 = (0x9d) // mov w19, #0x9d
@@ -2705,10 +2754,10 @@ func arm64Block(m *arm64Mem) {
     x15 = ((x15 & x5)) & 0xffffffff // and w15, w15, w5
     x5 = 0xfc9f592 // movk w5, #0xfc9, lsl #16
     x16 = ((x16 + x5)) // add w16, w16, w5
-    x5 = (ld4(m.frame, 0x2158)) // ldr w5, [sp, #0x2158]
+    x5 = (ld4(framePtr, 0x2158)) // ldr w5, [sp, #0x2158]
     x20 = (0xb7) // mov w20, #0xb7
     x7 = ((x7 ^ x19)) & 0xffffffff // eor w7, w7, w19
-    x7 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x1, w7, uxtw #2]
+    x7 = (ld4(framePtr, x1 - frameBase + 0 + (x7 << 2))) // ldr w7, [x1, w7, uxtw #2]
     x16 = ((x16 ^ x5)) // eor w16, w16, w5
     x5 = 0x19df15a // movk w5, #0x19d, lsl #16
     x5 = ((x5 + x16)) // add w5, w5, w16
@@ -2728,8 +2777,8 @@ func arm64Block(m *arm64Mem) {
     x6 = ((x12 & 0xff)) // and w6, w12, #0xff
     x5 = ((x5 ^ 0xe)) & 0xffffffff // eor w5, w5, #0xe
     x6 = ((x6 ^ 0x40)) & 0xffffffff // eor w6, w6, #0x40
-    x5 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x25, w5, uxtw #2]
-    x6 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x23, w6, uxtw #2]
+    x5 = (ld4(framePtr, x25 - frameBase + 0 + (x5 << 2))) // ldr w5, [x25, w5, uxtw #2]
+    x6 = (ld4(framePtr, x23 - frameBase + 0 + (x6 << 2))) // ldr w6, [x23, w6, uxtw #2]
     x17 = (sel(x15, x17, flZ)) // csel w17, w15, w17, eq
     x15 = ((x16 + 0x75f)) // add w15, w16, #0x75f
     x8 = ((x15 ^ x8)) // eor w8, w15, w8
@@ -2738,16 +2787,16 @@ func arm64Block(m *arm64Mem) {
     x5 = (0xf9) // mov w5, #0xf9
     x15 = ((x15 ^ x5)) & 0xffffffff // eor w15, w15, w5
     x6 = (0x7a) // mov w6, #0x7a
-    x19 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x15 << 2)))) // ldr w19, [x23, w15, uxtw #2]
+    x19 = (ld4(framePtr, x23 - frameBase + 0 + (x15 << 2))) // ldr w19, [x23, w15, uxtw #2]
     x15 = ((x2 & 0xff)) // and w15, w2, #0xff
     x6 = ((x6 ^ ((x12) >> 24))) & 0xffffffff // eor w6, w6, w12, lsr #24
     x15 = ((x15 ^ x20)) & 0xffffffff // eor w15, w15, w20
     x20 = (x4 >> 8) & 0xff // ubfx w20, w4, #8, #8
-    x6 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x22, w6, uxtw #2]
+    x6 = (ld4(framePtr, x22 - frameBase + 0 + (x6 << 2))) // ldr w6, [x22, w6, uxtw #2]
     x20 = ((x20 ^ x21)) & 0xffffffff // eor w20, w20, w21
-    x21 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x15 << 2)))) // ldr w21, [x23, w15, uxtw #2]
-    x15 = (ld4(m.frame, 0x2318)) // ldr w15, [sp, #0x2318]
-    x20 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x20 << 2)))) // ldr w20, [x1, w20, uxtw #2]
+    x21 = (ld4(framePtr, x23 - frameBase + 0 + (x15 << 2))) // ldr w21, [x23, w15, uxtw #2]
+    x15 = (ld4(framePtr, 0x2318)) // ldr w15, [sp, #0x2318]
+    x20 = (ld4(framePtr, x1 - frameBase + 0 + (x20 << 2))) // ldr w20, [x1, w20, uxtw #2]
     x5 = (x14 >> 8) & 0xff // ubfx w5, w14, #8, #8
     x27 = (0xbf) // mov w27, #0xbf
     x15 = ((x6 ^ x15)) // eor w15, w6, w15
@@ -2759,24 +2808,24 @@ func arm64Block(m *arm64Mem) {
     x17 = ((x3 + x17)) // add w17, w3, w17
     x3 = (x10 >> 8) & 0xff // ubfx w3, w10, #8, #8
     x7 = (0x14) // mov w7, #0x14
-    x6 = (ld4(m.frame, 0x2328)) // ldr w6, [sp, #0x2328]
+    x6 = (ld4(framePtr, 0x2328)) // ldr w6, [sp, #0x2328]
     x3 = ((x3 ^ x7)) & 0xffffffff // eor w3, w3, w7
     x7 = ((x10 >> 24)) // lsr w7, w10, #0x18
     x7 = ((x7 ^ 0x78)) & 0xffffffff // eor w7, w7, #0x78
-    x7 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x22, w7, uxtw #2]
+    x7 = (ld4(framePtr, x22 - frameBase + 0 + (x7 << 2))) // ldr w7, [x22, w7, uxtw #2]
     x6 = ((x19 ^ x6)) // eor w6, w19, w6
     x6 = ((x6 ^ x20)) // eor w6, w6, w20
     x19 = (x12 >> 16) & 0xff // ubfx w19, w12, #0x10, #8
     x20 = (0x45) // mov w20, #0x45
     x19 = ((x19 ^ x24)) & 0xffffffff // eor w19, w19, w24
-    x3 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x1, w3, uxtw #2]
+    x3 = (ld4(framePtr, x1 - frameBase + 0 + (x3 << 2))) // ldr w3, [x1, w3, uxtw #2]
     x20 = ((x20 ^ ((x2) >> 24))) & 0xffffffff // eor w20, w20, w2, lsr #24
     x16 = ((x16 ^ x7)) // eor w16, w16, w7
-    x7 = (ld4(m.frame, 0x22f8)) // ldr w7, [sp, #0x22f8]
+    x7 = (ld4(framePtr, 0x22f8)) // ldr w7, [sp, #0x22f8]
     x5 = ((x5 ^ x27)) & 0xffffffff // eor w5, w5, w27
-    x19 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x19 << 2)))) // ldr w19, [x25, w19, uxtw #2]
-    x20 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x20 << 2)))) // ldr w20, [x22, w20, uxtw #2]
-    x5 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x1, w5, uxtw #2]
+    x19 = (ld4(framePtr, x25 - frameBase + 0 + (x19 << 2))) // ldr w19, [x25, w19, uxtw #2]
+    x20 = (ld4(framePtr, x22 - frameBase + 0 + (x20 << 2))) // ldr w20, [x22, w20, uxtw #2]
+    x5 = (ld4(framePtr, x1 - frameBase + 0 + (x5 << 2))) // ldr w5, [x1, w5, uxtw #2]
     x3 = ((x3 ^ x7)) // eor w3, w3, w7
     x3 = ((x3 ^ x19)) // eor w3, w3, w19
     x6 = ((x6 ^ x20)) // eor w6, w6, w20
@@ -2788,21 +2837,21 @@ func arm64Block(m *arm64Mem) {
     x21 = ((x4 & 0xff)) // and w21, w4, #0xff
     x20 = ((x24 ^ ((x4) >> 24))) & 0xffffffff // eor w20, w24, w4, lsr #24
     x21 = ((x21 ^ x26)) & 0xffffffff // eor w21, w21, w26
-    x19 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x19 << 2)))) // ldr w19, [x1, w19, uxtw #2]
-    x26 = (ld4(m.frame, 0x1ee0)) // ldr w26, [sp, #0x1ee0]
-    x20 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x20 << 2)))) // ldr w20, [x22, w20, uxtw #2]
+    x19 = (ld4(framePtr, x1 - frameBase + 0 + (x19 << 2))) // ldr w19, [x1, w19, uxtw #2]
+    x26 = (ld4(framePtr, 0x1ee0)) // ldr w26, [sp, #0x1ee0]
+    x20 = (ld4(framePtr, x22 - frameBase + 0 + (x20 << 2))) // ldr w20, [x22, w20, uxtw #2]
     x7 = ((x14 >> 24)) // lsr w7, w14, #0x18
     x24 = ((x24 ^ ((x13) >> 24))) & 0xffffffff // eor w24, w24, w13, lsr #24
     x19 = ((x19 ^ x26)) // eor w19, w19, w26
     x4 = (x4 >> 16) & 0xff // ubfx w4, w4, #0x10, #8
     x7 = ((x7 ^ 0xf)) & 0xffffffff // eor w7, w7, #0xf
-    x24 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x24 << 2)))) // ldr w24, [x22, w24, uxtw #2]
-    x21 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x21 << 2)))) // ldr w21, [x23, w21, uxtw #2]
+    x24 = (ld4(framePtr, x22 - frameBase + 0 + (x24 << 2))) // ldr w24, [x22, w24, uxtw #2]
+    x21 = (ld4(framePtr, x23 - frameBase + 0 + (x21 << 2))) // ldr w21, [x23, w21, uxtw #2]
     x19 = ((x19 ^ x20)) // eor w19, w19, w20
-    x20 = (ld4(m.frame, 0x22b0)) // ldr w20, [sp, #0x22b0]
+    x20 = (ld4(framePtr, 0x22b0)) // ldr w20, [sp, #0x22b0]
     x4 = ((x4 ^ x0)) & 0xffffffff // eor w4, w4, w0
-    x7 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x22, w7, uxtw #2]
-    x4 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x25, w4, uxtw #2]
+    x7 = (ld4(framePtr, x22 - frameBase + 0 + (x7 << 2))) // ldr w7, [x22, w7, uxtw #2]
+    x4 = (ld4(framePtr, x25 - frameBase + 0 + (x4 << 2))) // ldr w4, [x25, w4, uxtw #2]
     x5 = ((x5 ^ x24)) // eor w5, w5, w24
     x20 = ((x21 ^ x20)) // eor w20, w21, w20
     x0 = 0x217df51a // movk w0, #0x217d, lsl #16
@@ -2815,9 +2864,9 @@ func arm64Block(m *arm64Mem) {
     x17 = ((x17 - x5)) // sub w17, w17, w5
     x5 = ((x13 & 0xff)) // and w5, w13, #0xff
     x0 = (0xb9) // mov w0, #0xb9
-    x14 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x14 << 2)))) // ldr w14, [x25, w14, uxtw #2]
+    x14 = (ld4(framePtr, x25 - frameBase + 0 + (x14 << 2))) // ldr w14, [x25, w14, uxtw #2]
     x5 = ((x5 ^ x0)) & 0xffffffff // eor w5, w5, w0
-    x5 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x23, w5, uxtw #2]
+    x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, w5, uxtw #2]
     x2 = (x2 >> 16) & 0xff // ubfx w2, w2, #0x10, #8
     x20 = (0xc6) // mov w20, #0xc6
     x2 = ((x2 ^ x20)) & 0xffffffff // eor w2, w2, w20
@@ -2825,11 +2874,11 @@ func arm64Block(m *arm64Mem) {
     x14 = ((x19 ^ x14)) // eor w14, w19, w14
     x13 = (x13 >> 8) & 0xff // ubfx w13, w13, #8, #8
     x0 = (0xe9) // mov w0, #0xe9
-    x2 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x25, w2, uxtw #2]
+    x2 = (ld4(framePtr, x25 - frameBase + 0 + (x2 << 2))) // ldr w2, [x25, w2, uxtw #2]
     x13 = ((x13 ^ x0)) & 0xffffffff // eor w13, w13, w0
     x5 = ((x14 ^ x5)) & 0xffffffff // eor w5, w14, w5
-    x14 = (ld4(m.frame, 0x2610)) // ldr w14, [sp, #0x2610]
-    x13 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x13 << 2)))) // ldr w13, [x1, w13, uxtw #2]
+    x14 = (ld4(framePtr, 0x2610)) // ldr w14, [sp, #0x2610]
+    x13 = (ld4(framePtr, x1 - frameBase + 0 + (x13 << 2))) // ldr w13, [x1, w13, uxtw #2]
     x2 = ((x7 ^ x2)) // eor w2, w7, w2
     x0 = (0xc9) // mov w0, #0xc9
     x14 = ((x14 + 0xc4)) // add w14, w14, #0xc4
@@ -2839,35 +2888,35 @@ func arm64Block(m *arm64Mem) {
     x14 = ((x30 ^ ((x5) >> 24))) & 0xffffffff // eor w14, w30, w5, lsr #24
     x7 = ((x4 & 0xff)) // and w7, w4, #0xff
     x13 = ((x17 + x13)) // add w13, w17, w13
-    x14 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x14 << 2)))) // ldr w14, [x22, w14, uxtw #2]
+    x14 = (ld4(framePtr, x22 - frameBase + 0 + (x14 << 2))) // ldr w14, [x22, w14, uxtw #2]
     x17 = (x4 >> 8) & 0xff // ubfx w17, w4, #8, #8
     x7 = ((x7 ^ x0)) & 0xffffffff // eor w7, w7, w0
     x19 = ((x5 & 0xff)) // and w19, w5, #0xff
     x0 = (0x2d) // mov w0, #0x2d
-    x26 = (ld4(m.frame, 0x22c0)) // ldr w26, [sp, #0x22c0]
+    x26 = (ld4(framePtr, 0x22c0)) // ldr w26, [sp, #0x22c0]
     x17 = ((x17 ^ 0xf)) & 0xffffffff // eor w17, w17, #0xf
     x19 = ((x19 ^ x0)) & 0xffffffff // eor w19, w19, w0
-    x17 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x1, w17, uxtw #2]
-    x7 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x23, w7, uxtw #2]
-    x19 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x19 << 2)))) // ldr w19, [x23, w19, uxtw #2]
+    x17 = (ld4(framePtr, x1 - frameBase + 0 + (x17 << 2))) // ldr w17, [x1, w17, uxtw #2]
+    x7 = (ld4(framePtr, x23 - frameBase + 0 + (x7 << 2))) // ldr w7, [x23, w7, uxtw #2]
+    x19 = (ld4(framePtr, x23 - frameBase + 0 + (x19 << 2))) // ldr w19, [x23, w19, uxtw #2]
     x21 = (0xeb) // mov w21, #0xeb
     x20 = ((x20 ^ x21)) & 0xffffffff // eor w20, w20, w21
     x8 = ((x8 ^ x13)) & 0xffffffff // eor w8, w8, w13
     x13 = ((x14 ^ x26)) // eor w13, w14, w26
     x14 = (0x4b) // mov w14, #0x4b
-    x20 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x20 << 2)))) // ldr w20, [x25, w20, uxtw #2]
+    x20 = (ld4(framePtr, x25 - frameBase + 0 + (x20 << 2))) // ldr w20, [x25, w20, uxtw #2]
     x14 = ((x14 ^ ((x4) >> 24))) & 0xffffffff // eor w14, w14, w4, lsr #24
     x7 = ((x13 ^ x7)) // eor w7, w13, w7
     x13 = ((x19 ^ x17)) // eor w13, w19, w17
-    x17 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x14 << 2)))) // ldr w17, [x22, w14, uxtw #2]
+    x17 = (ld4(framePtr, x22 - frameBase + 0 + (x14 << 2))) // ldr w17, [x22, w14, uxtw #2]
     x14 = (x5 >> 16) & 0xff // ubfx w14, w5, #0x10, #8
     x0 = (0x16) // mov w0, #0x16
     x14 = ((x14 ^ x0)) & 0xffffffff // eor w14, w14, w0
-    x19 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x14 << 2)))) // ldr w19, [x25, w14, uxtw #2]
+    x19 = (ld4(framePtr, x25 - frameBase + 0 + (x14 << 2))) // ldr w19, [x25, w14, uxtw #2]
     x14 = ((x11 ^ ((x8) >> 24))) & 0xffffffff // eor w14, w11, w8, lsr #24
     x6 = ((x6 ^ x20)) & 0xffffffff // eor w6, w6, w20
-    x20 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x14 << 2)))) // ldr w20, [x22, w14, uxtw #2]
-    x14 = (ld4(m.frame, 0x2608)) // ldr w14, [sp, #0x2608]
+    x20 = (ld4(framePtr, x22 - frameBase + 0 + (x14 << 2))) // ldr w20, [x22, w14, uxtw #2]
+    x14 = (ld4(framePtr, 0x2608)) // ldr w14, [sp, #0x2608]
     x11 = 0xe382378 // movk w11, #0xe38, lsl #16
     x0 = ((x3 ^ x20)) // eor w0, w3, w20
     x14 = ((x14 + x11)) // add w14, w14, w11
@@ -2880,10 +2929,10 @@ func arm64Block(m *arm64Mem) {
     x11 = (0xa4) // mov w11, #0xa4
     x4 = ((x28 ^ ((x6) >> 24))) & 0xffffffff // eor w4, w28, w6, lsr #24
     x19 = ((x19 ^ x11)) & 0xffffffff // eor w19, w19, w11
-    x3 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x25, w3, uxtw #2]
-    x24 = (ld4(m.frame, 0x22b8)) // ldr w24, [sp, #0x22b8]
-    x4 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x22, w4, uxtw #2]
-    x19 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x19 << 2)))) // ldr w19, [x25, w19, uxtw #2]
+    x3 = (ld4(framePtr, x25 - frameBase + 0 + (x3 << 2))) // ldr w3, [x25, w3, uxtw #2]
+    x24 = (ld4(framePtr, 0x22b8)) // ldr w24, [sp, #0x22b8]
+    x4 = (ld4(framePtr, x22 - frameBase + 0 + (x4 << 2))) // ldr w4, [x22, w4, uxtw #2]
+    x19 = (ld4(framePtr, x25 - frameBase + 0 + (x19 << 2))) // ldr w19, [x25, w19, uxtw #2]
     x20 = (x2 >> 8) & 0xff // ubfx w20, w2, #8, #8
     x11 = (0x5) // mov w11, #5
     x3 = ((x3 ^ x24)) // eor w3, w3, w24
@@ -2897,10 +2946,10 @@ func arm64Block(m *arm64Mem) {
     x7 = ((x7 ^ 0x7e)) & 0xffffffff // eor w7, w7, #0x7e
     x9 = ((x9 & 0xff)) // and w9, w9, #0xff
     x11 = (0xbe) // mov w11, #0xbe
-    x21 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x21 << 2)))) // ldr w21, [x1, w21, uxtw #2]
-    x7 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x22, w7, uxtw #2]
+    x21 = (ld4(framePtr, x1 - frameBase + 0 + (x21 << 2))) // ldr w21, [x1, w21, uxtw #2]
+    x7 = (ld4(framePtr, x22 - frameBase + 0 + (x7 << 2))) // ldr w7, [x22, w7, uxtw #2]
     x9 = ((x9 ^ x11)) & 0xffffffff // eor w9, w9, w11
-    x11 = (ld4(m.frame, 0x2288)) // ldr w11, [sp, #0x2288]
+    x11 = (ld4(framePtr, 0x2288)) // ldr w11, [sp, #0x2288]
     x16 = ((x16 ^ x21)) // eor w16, w16, w21
     x5 = (x5 >> 8) & 0xff // ubfx w5, w5, #8, #8
     x19 = (x8 >> 16) & 0xff // ubfx w19, w8, #0x10, #8
@@ -2910,10 +2959,10 @@ func arm64Block(m *arm64Mem) {
     x21 = (0xaa) // mov w21, #0xaa
     x5 = ((x5 ^ x11)) & 0xffffffff // eor w5, w5, w11
     x8 = ((x8 ^ x21)) & 0xffffffff // eor w8, w8, w21
-    x9 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x9 << 2)))) // ldr w9, [x23, w9, uxtw #2]
-    x8 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x23, w8, uxtw #2]
-    x5 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x1, w5, uxtw #2]
-    x20 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x20 << 2)))) // ldr w20, [x1, w20, uxtw #2]
+    x9 = (ld4(framePtr, x23 - frameBase + 0 + (x9 << 2))) // ldr w9, [x23, w9, uxtw #2]
+    x8 = (ld4(framePtr, x23 - frameBase + 0 + (x8 << 2))) // ldr w8, [x23, w8, uxtw #2]
+    x5 = (ld4(framePtr, x1 - frameBase + 0 + (x5 << 2))) // ldr w5, [x1, w5, uxtw #2]
+    x20 = (ld4(framePtr, x1 - frameBase + 0 + (x20 << 2))) // ldr w20, [x1, w20, uxtw #2]
     x28 = ((x0 ^ x9)) & 0xffffffff // eor w28, w0, w9
     x15 = ((x15 ^ x8)) // eor w15, w15, w8
     x3 = ((x3 ^ x5)) // eor w3, w3, w5
@@ -2924,10 +2973,10 @@ func arm64Block(m *arm64Mem) {
     x8 = ((x8 ^ x6)) & 0xffffffff // eor w8, w8, w6
     x6 = ((x2 >> 24)) // lsr w6, w2, #0x18
     x6 = ((x6 ^ 0xf)) & 0xffffffff // eor w6, w6, #0xf
-    x8 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x25, w8, uxtw #2]
+    x8 = (ld4(framePtr, x25 - frameBase + 0 + (x8 << 2))) // ldr w8, [x25, w8, uxtw #2]
     x11 = (0x2a) // mov w11, #0x2a
-    x6 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x22, w6, uxtw #2]
-    x21 = (ld4(m.frame, 0x22d0)) // ldr w21, [sp, #0x22d0]
+    x6 = (ld4(framePtr, x22 - frameBase + 0 + (x6 << 2))) // ldr w6, [x22, w6, uxtw #2]
+    x21 = (ld4(framePtr, 0x22d0)) // ldr w21, [sp, #0x22d0]
     x5 = ((x5 ^ x11)) & 0xffffffff // eor w5, w5, w11
     x11 = 0xa9f7ef6 // movk w11, #0xa9f, lsl #16
     x8 = ((x8 ^ x11)) // eor w8, w8, w11
@@ -2937,9 +2986,9 @@ func arm64Block(m *arm64Mem) {
     x11 = 0x4c680abb // movk w11, #0x4c68, lsl #16
     x19 = ((x19 ^ x20)) & 0xffffffff // eor w19, w19, w20
     x6 = ((x6 ^ x11)) // eor w6, w6, w11
-    x11 = (ld4(m.frame, 0x25e0)) // ldr w11, [sp, #0x25e0]
-    x19 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x19 << 2)))) // ldr w19, [x25, w19, uxtw #2]
-    x5 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x23, w5, uxtw #2]
+    x11 = (ld4(framePtr, 0x25e0)) // ldr w11, [sp, #0x25e0]
+    x19 = (ld4(framePtr, x25 - frameBase + 0 + (x19 << 2))) // ldr w19, [x25, w19, uxtw #2]
+    x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, w5, uxtw #2]
     x30 = (0x57) & 0xffffffff // mov w30, #0x57
     x11 = ((x11 + 0x6f5)) // add w11, w11, #0x6f5
     x7 = ((x7 ^ x19)) // eor w7, w7, w19
@@ -2956,12 +3005,12 @@ func arm64Block(m *arm64Mem) {
     x9 = ((x9 ^ 0x8)) & 0xffffffff // eor w9, w9, #8
     x12 = (x12 >> 8) & 0xff // ubfx w12, w12, #8, #8
     x10 = ((x10 ^ x30)) & 0xffffffff // eor w10, w10, w30
-    x16 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x16 << 2)))) // ldr w16, [x25, w16, uxtw #2]
-    x17 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x17 << 2)))) // ldr w17, [x23, w17, uxtw #2]
-    x9 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x9 << 2)))) // ldr w9, [x1, w9, uxtw #2]
+    x16 = (ld4(framePtr, x25 - frameBase + 0 + (x16 << 2))) // ldr w16, [x25, w16, uxtw #2]
+    x17 = (ld4(framePtr, x23 - frameBase + 0 + (x17 << 2))) // ldr w17, [x23, w17, uxtw #2]
+    x9 = (ld4(framePtr, x1 - frameBase + 0 + (x9 << 2))) // ldr w9, [x1, w9, uxtw #2]
     x12 = ((x12 ^ x27)) & 0xffffffff // eor w12, w12, w27
-    x10 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x10 << 2)))) // ldr w10, [x23, w10, uxtw #2]
-    x12 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x12 << 2)))) // ldr w12, [x1, w12, uxtw #2]
+    x10 = (ld4(framePtr, x23 - frameBase + 0 + (x10 << 2))) // ldr w10, [x23, w10, uxtw #2]
+    x12 = (ld4(framePtr, x1 - frameBase + 0 + (x12 << 2))) // ldr w12, [x1, w12, uxtw #2]
     x0 = 0xfb99bef0 // movk w0, #0xfb99, lsl #16
     x15 = ((x15 ^ x16)) & 0xffffffff // eor w15, w15, w16
     x16 = ((x3 ^ x17)) // eor w16, w3, w17
@@ -2976,9 +3025,9 @@ func arm64Block(m *arm64Mem) {
     x10 = ((x10 ^ x12)) & 0xffffffff // eor w10, w10, w12
     x4 = ((x4 ^ x0)) & 0xffffffff // eor w4, w4, w0
     x0 = (0x51) // mov w0, #0x51
-    x3 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x25, w3, uxtw #2]
+    x3 = (ld4(framePtr, x25 - frameBase + 0 + (x3 << 2))) // ldr w3, [x25, w3, uxtw #2]
     x5 = ((x0 ^ ((x10) >> 24))) & 0xffffffff // eor w5, w0, w10, lsr #24
-    x5 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x22, w5, uxtw #2]
+    x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
     x3 = ((x3 ^ x26)) // eor w3, w3, w26
     x17 = 0xfdccdf78 // movk w17, #0xfdcc, lsl #16
     x3 = ((x3 ^ x5)) // eor w3, w3, w5
@@ -2999,9 +3048,9 @@ func arm64Block(m *arm64Mem) {
     x12 = ((x19 - x12)) // sub w12, w19, w12
     x2 = ((x2 ^ 0x70)) & 0xffffffff // eor w2, w2, #0x70
     x0 = 0x58359bab // movk w0, #0x5835, lsl #16
-    x2 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x22, w2, uxtw #2]
+    x2 = (ld4(framePtr, x22 - frameBase + 0 + (x2 << 2))) // ldr w2, [x22, w2, uxtw #2]
     x12 = ((x0 + ((x12) << 1))) // add w12, w0, w12, lsl #1
-    x4 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x25, w4, uxtw #2]
+    x4 = (ld4(framePtr, x25 - frameBase + 0 + (x4 << 2))) // ldr w4, [x25, w4, uxtw #2]
     x0 = 0xa0571437 // movk w0, #0xa057, lsl #16
     x12 = ((x12 + x0)) // add w12, w12, w0
     x0 = 0x773501c // movk w0, #0x773, lsl #16
@@ -3011,10 +3060,10 @@ func arm64Block(m *arm64Mem) {
     x4 = ((x11 >> 24)) // lsr w4, w11, #0x18
     x4 = ((x4 ^ 0x7)) & 0xffffffff // eor w4, w4, #7
     x19 = 0x7ffbd3ec // add w19, w0, #0x413
-    x0 = (ld4(m.frame, 0x2128)) // ldr w0, [sp, #0x2128]
-    x5 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x23, w5, uxtw #2]
-    x4 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x22, w4, uxtw #2]
-    x6 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x6 << 2)))) // ldr w6, [x23, w6, uxtw #2]
+    x0 = (ld4(framePtr, 0x2128)) // ldr w0, [sp, #0x2128]
+    x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, w5, uxtw #2]
+    x4 = (ld4(framePtr, x22 - frameBase + 0 + (x4 << 2))) // ldr w4, [x22, w4, uxtw #2]
+    x6 = (ld4(framePtr, x23 - frameBase + 0 + (x6 << 2))) // ldr w6, [x23, w6, uxtw #2]
     x12 = ((x12 + 0x2)) // add w12, w12, #2
     x19 = ((x19 & ((x12) << 1))) // and w19, w19, w12, lsl #1
     x12 = ((x12 ^ x0)) // eor w12, w12, w0
@@ -3024,7 +3073,7 @@ func arm64Block(m *arm64Mem) {
     x0 = (0x23) // mov w0, #0x23
     x5 = ((x10 & 0xff)) // and w5, w10, #0xff
     x6 = (0x33) // mov w6, #0x33
-    x7 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x7 << 2)))) // ldr w7, [x1, w7, uxtw #2]
+    x7 = (ld4(framePtr, x1 - frameBase + 0 + (x7 << 2))) // ldr w7, [x1, w7, uxtw #2]
     x11 = (x11 >> 16) & 0xff // ubfx w11, w11, #0x10, #8
     x4 = ((x0 ^ ((x15) >> 24))) & 0xffffffff // eor w4, w0, w15, lsr #24
     x15 = (x15 >> 8) & 0xff // ubfx w15, w15, #8, #8
@@ -3032,10 +3081,10 @@ func arm64Block(m *arm64Mem) {
     x5 = ((x5 ^ x6)) & 0xffffffff // eor w5, w5, w6
     x11 = ((x11 ^ x0)) & 0xffffffff // eor w11, w11, w0
     x15 = ((x15 ^ 0xf8)) & 0xffffffff // eor w15, w15, #0xf8
-    x5 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x5 << 2)))) // ldr w5, [x23, w5, uxtw #2]
-    x11 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x11 << 2)))) // ldr w11, [x25, w11, uxtw #2]
-    x15 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x15 << 2)))) // ldr w15, [x1, w15, uxtw #2]
-    x4 = (ld4(m.frame, uint64(x22 - m.frameBase + 0 + (x4 << 2)))) // ldr w4, [x22, w4, uxtw #2]
+    x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, w5, uxtw #2]
+    x11 = (ld4(framePtr, x25 - frameBase + 0 + (x11 << 2))) // ldr w11, [x25, w11, uxtw #2]
+    x15 = (ld4(framePtr, x1 - frameBase + 0 + (x15 << 2))) // ldr w15, [x1, w15, uxtw #2]
+    x4 = (ld4(framePtr, x22 - frameBase + 0 + (x4 << 2))) // ldr w4, [x22, w4, uxtw #2]
     x2 = ((x2 ^ x7)) // eor w2, w2, w7
     x14 = ((x17 ^ x14)) // eor w14, w17, w14
     x17 = ((x2 ^ x5)) // eor w17, w2, w5
@@ -3052,9 +3101,9 @@ func arm64Block(m *arm64Mem) {
     x10 = (x10 >> 8) & 0xff // ubfx w10, w10, #8, #8
     x4 = (0x9c) // mov w4, #0x9c
     x10 = ((x10 ^ x4)) & 0xffffffff // eor w10, w10, w4
-    x2 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x2 << 2)))) // ldr w2, [x1, w2, uxtw #2]
-    x10 = (ld4(m.frame, uint64(x1 - m.frameBase + 0 + (x10 << 2)))) // ldr w10, [x1, w10, uxtw #2]
-    x1 = (ld4(m.frame, uint64(x23 - m.frameBase + 0 + (x0 << 2)))) // ldr w1, [x23, w0, uxtw #2]
+    x2 = (ld4(framePtr, x1 - frameBase + 0 + (x2 << 2))) // ldr w2, [x1, w2, uxtw #2]
+    x10 = (ld4(framePtr, x1 - frameBase + 0 + (x10 << 2))) // ldr w10, [x1, w10, uxtw #2]
+    x1 = (ld4(framePtr, x23 - frameBase + 0 + (x0 << 2))) // ldr w1, [x23, w0, uxtw #2]
     x0 = (0xee) // mov w0, #0xee
     x3 = ((x3 ^ x0)) & 0xffffffff // eor w3, w3, w0
     x10 = ((x11 ^ x10)) // eor w10, w11, w10
@@ -3071,10 +3120,10 @@ func arm64Block(m *arm64Mem) {
     x10 = ((x10 ^ x1)) // eor w10, w10, w1
     x12 = ((x12 - x14)) // sub w12, w12, w14
     x1 = ((x9 ^ x0)) // eor w1, w9, w0
-    x0 = (ld4(m.frame, 0x20f0)) // ldr w0, [sp, #0x20f0]
+    x0 = (ld4(framePtr, 0x20f0)) // ldr w0, [sp, #0x20f0]
     x14 = 0x31d443c4 // movk w14, #0x31d4, lsl #16
     x14 = ((x15 ^ x14)) // eor w14, w15, w14
-    x3 = (ld4(m.frame, uint64(x25 - m.frameBase + 0 + (x3 << 2)))) // ldr w3, [x25, w3, uxtw #2]
+    x3 = (ld4(framePtr, x25 - frameBase + 0 + (x3 << 2))) // ldr w3, [x25, w3, uxtw #2]
     x14 = ((x14 ^ x9)) // eor w14, w14, w9
     x14 = ((x1 + x14)) // add w14, w1, w14
     x1 = ((x8 ^ x0)) // eor w1, w8, w0
@@ -3101,10 +3150,10 @@ func arm64Block(m *arm64Mem) {
     x1 = ((x1 + x16)) // add w1, w1, w16
     x0 = 0x7cfdaff5 // movk w0, #0x7cfd, lsl #16
     x2 = ((x1 ^ x0)) // eor w2, w1, w0
-    x0 = (ld4(m.frame, 0x2120)) // ldr w0, [sp, #0x2120]
+    x0 = (ld4(framePtr, 0x2120)) // ldr w0, [sp, #0x2120]
     x10 = ((x10 + x2)) // add w10, w10, w2
-    x7 = ld8(m.frame, 0x26e8) // ldr x7, [sp, #0x26e8]
-    x3 = ld8(m.frame, 0x2700) // ldr x3, [sp, #0x2700]
+    x7 = ld8(framePtr, 0x26e8) // ldr x7, [sp, #0x26e8]
+    x3 = ld8(framePtr, 0x2700) // ldr x3, [sp, #0x2700]
     x14 = ((x0 & ((x14) << 1))) // and w14, w0, w14, lsl #1
     x14 = ((x15 + x14)) // add w14, w15, w14
     x15 = 0xe1957aaf // movk w15, #0xe195, lsl #16
@@ -3126,17 +3175,17 @@ func arm64Block(m *arm64Mem) {
     x13 = ((x0 & ((x13) << 1))) // and w13, w0, w13, lsl #1
     x11 = ((x11 + x13)) // add w11, w11, w13
     x13 = ((x14 + 0x652)) // add w13, w14, #0x652
-    x14 = (ld4(m.frame, 0x2118)) // ldr w14, [sp, #0x2118]
-    x0 = (ld4(m.frame, 0x2110)) // ldr w0, [sp, #0x2110]
+    x14 = (ld4(framePtr, 0x2118)) // ldr w14, [sp, #0x2118]
+    x0 = (ld4(framePtr, 0x2110)) // ldr w0, [sp, #0x2110]
     x15 = ((x15 + x1)) // add w15, w15, w1
-    x22 = ld8(m.frame, 0x1f00) // ldr x22, [sp, #0x1f00]
+    x22 = ld8(framePtr, 0x1f00) // ldr x22, [sp, #0x1f00]
     x14 = ((x13 ^ x14)) // eor w14, w13, w14
     x13 = ((x0 & ((x13) << 1))) // and w13, w0, w13, lsl #1
     x13 = ((x13 + x14)) // add w13, w13, w14
     x14 = 0xcec46bca // movk w14, #0xcec4, lsl #16
     x14 = ((x17 ^ x14)) // eor w14, w17, w14
     x17 = 0x4df26b23 // movk w17, #0x4df2, lsl #16
-    x0 = (ld4(m.frame, 0x20e8)) // ldr w0, [sp, #0x20e8]
+    x0 = (ld4(framePtr, 0x20e8)) // ldr w0, [sp, #0x20e8]
     x17 = ((x15 ^ x17)) // eor w17, w15, w17
     x14 = ((x14 + x17)) // add w14, w14, w17
     x17 = 0xdffeaf3c // movk w17, #0xdffe, lsl #16
@@ -3145,16 +3194,16 @@ func arm64Block(m *arm64Mem) {
     x11 = ((x11 + x17)) // add w11, w11, w17
     x17 = 0x8302500c // movk w17, #0x8302, lsl #16
     x10 = ((x10 + x17)) // add w10, w10, w17
-    x17 = (ld4(m.frame, 0x20e0)) // ldr w17, [sp, #0x20e0]
-    x0 = (ld4(m.frame, 0x20d8)) // ldr w0, [sp, #0x20d8]
-    x28 = ld8(m.frame, 0x25f0) // ldr x28, [sp, #0x25f0]
+    x17 = (ld4(framePtr, 0x20e0)) // ldr w17, [sp, #0x20e0]
+    x0 = (ld4(framePtr, 0x20d8)) // ldr w0, [sp, #0x20d8]
+    x28 = ld8(framePtr, 0x25f0) // ldr x28, [sp, #0x25f0]
     x17 = ((x10 ^ x17)) // eor w17, w10, w17
     x10 = ((x0 & ((x10) << 1))) // and w10, w0, w10, lsl #1
     x10 = ((x10 + x17)) // add w10, w10, w17
     x17 = 0x9be4d646 // movk w17, #0x9be4, lsl #16
     x15 = ((x17 & ((x15) << 1))) // and w15, w17, w15, lsl #1
     x14 = ((x14 + x15)) // add w14, w14, w15
-    x15 = (ld4(m.frame, 0x20c8)) // ldr w15, [sp, #0x20c8]
+    x15 = (ld4(framePtr, 0x20c8)) // ldr w15, [sp, #0x20c8]
     x17 = 0x30264fd0 // movk w17, #0x3026, lsl #16
     x15 = ((x17 + x10 * x15)) // madd w15, w10, w15, w17
     x17 = 0xa371574d // movk w17, #0xa371, lsl #16
@@ -3172,7 +3221,7 @@ func arm64Block(m *arm64Mem) {
     x17 = 0x3202a528 // movk w17, #0x3202, lsl #16
     x15 = ((x15 & x17)) // and w15, w15, w17
     x11 = ((x11 - x15)) // sub w11, w11, w15
-    x15 = (ld4(m.frame, 0x2108)) // ldr w15, [sp, #0x2108]
+    x15 = (ld4(framePtr, 0x2108)) // ldr w15, [sp, #0x2108]
     x17 = 0x85420606 // movk w17, #0x8542, lsl #16
     x10 = ((x10 + 0x4bd)) // add w10, w10, #0x4bd
     x15 = ((x17 + x13 * x15)) // madd w15, w13, w15, w17
@@ -3183,8 +3232,8 @@ func arm64Block(m *arm64Mem) {
     x13 = ((x15 + x13 * x17)) // madd w13, w13, w17, w15
     x15 = 0xb20d94de // movk w15, #0xb20d, lsl #16
     x14 = ((x14 + x15)) // add w14, w14, w15
-    x15 = (ld4(m.frame, 0x2100)) // ldr w15, [sp, #0x2100]
-    x17 = (ld4(m.frame, 0x20f8)) // ldr w17, [sp, #0x20f8]
+    x15 = (ld4(framePtr, 0x2100)) // ldr w15, [sp, #0x2100]
+    x17 = (ld4(framePtr, 0x20f8)) // ldr w17, [sp, #0x20f8]
     x11 = ((x11 + 0x8a6)) // add w11, w11, #0x8a6
     x11 = ((x11 ^ x10)) // eor w11, w11, w10
     x15 = ((x14 ^ x15)) // eor w15, w14, w15
@@ -3202,8 +3251,8 @@ func arm64Block(m *arm64Mem) {
     x14 = ((x15 + x14)) // add w14, w15, w14
     x15 = 0xe6cbb5bf // movk w15, #0xe6cb, lsl #16
     x10 = ((x10 + x15)) // add w10, w10, w15
-    x15 = (ld4(m.frame, 0x20b0)) // ldr w15, [sp, #0x20b0]
-    x17 = (ld4(m.frame, 0x20c0)) // ldr w17, [sp, #0x20c0]
+    x15 = (ld4(framePtr, 0x20b0)) // ldr w15, [sp, #0x20b0]
+    x17 = (ld4(framePtr, 0x20c0)) // ldr w17, [sp, #0x20c0]
     x0 = 0xf6fffafb // movk w0, #0xf6ff, lsl #16
     x15 = ((x15 & ((x10) << 1))) // and w15, w15, w10, lsl #1
     x10 = ((x10 - x15)) // sub w10, w10, w15
@@ -3217,9 +3266,9 @@ func arm64Block(m *arm64Mem) {
     x11 = ((x11 ^ x15)) // eor w11, w11, w15
     x15 = ((x0 - x14)) // sub w15, w0, w14
     x11 = ((x11 + x15)) // add w11, w11, w15
-    x15 = (ld4(m.frame, 0x20a8)) // ldr w15, [sp, #0x20a8]
-    x17 = (ld4(m.frame, 0x20a0)) // ldr w17, [sp, #0x20a0]
-    x0 = ld8(m.frame, 0x2708) // ldr x0, [sp, #0x2708]
+    x15 = (ld4(framePtr, 0x20a8)) // ldr w15, [sp, #0x20a8]
+    x17 = (ld4(framePtr, 0x20a0)) // ldr w17, [sp, #0x20a0]
+    x0 = ld8(framePtr, 0x2708) // ldr x0, [sp, #0x2708]
     x15 = ((x11 ^ x15)) // eor w15, w11, w15
     x11 = ((x17 & ((x11) << 1))) // and w11, w17, w11, lsl #1
     x11 = ((x11 + x15)) // add w11, w11, w15
@@ -3230,7 +3279,7 @@ func arm64Block(m *arm64Mem) {
     x15 = 0x18c12bb4 // movk w15, #0x18c1, lsl #16
     x10 = ((x10 ^ x13)) // eor w10, w10, w13
     x13 = ((x13 ^ x15)) // eor w13, w13, w15
-    x15 = (ld4(m.frame, 0x2090)) // ldr w15, [sp, #0x2090]
+    x15 = (ld4(framePtr, 0x2090)) // ldr w15, [sp, #0x2090]
     x13 = ((x10 + x13)) // add w13, w10, w13
     x17 = 0xdff9ffee // movk w17, #0xdff9, lsl #16
     x15 = ((x13 ^ x15)) // eor w15, w13, w15
@@ -3249,10 +3298,10 @@ func arm64Block(m *arm64Mem) {
     x8 = ((x11 ^ x8)) & 0xffffffff // eor w8, w11, w8
     x11 = ((x11 ^ x15)) // eor w11, w11, w15
     x10 = ((x10 + x11)) // add w10, w10, w11
-    x11 = (ld4(m.frame, 0x2080)) // ldr w11, [sp, #0x2080]
-    x15 = (ld4(m.frame, 0x2078)) // ldr w15, [sp, #0x2078]
+    x11 = (ld4(framePtr, 0x2080)) // ldr w11, [sp, #0x2080]
+    x15 = (ld4(framePtr, 0x2078)) // ldr w15, [sp, #0x2078]
     x10 = ((x10 + 0x1)) // add w10, w10, #1
-    x17 = ld8(m.frame, 0x2728) // ldr x17, [sp, #0x2728]
+    x17 = ld8(framePtr, 0x2728) // ldr x17, [sp, #0x2728]
     x11 = ((x10 ^ x11)) // eor w11, w10, w11
     x10 = ((x15 & ((x10) << 1))) // and w10, w15, w10, lsl #1
     x10 = ((x10 + x11)) // add w10, w10, w11
@@ -3288,8 +3337,8 @@ func arm64Block(m *arm64Mem) {
     x11 = ((x11 - x15)) // sub w11, w11, w15
     x12 = ((x12 ^ ((x8) >> 24))) & 0xffffffff // eor w12, w12, w8, lsr #24
     x15 = 0x29640565 // movk w15, #0x2964, lsl #16
-    x12 = (ld4(m.frame, uint64(x17 - m.frameBase + 0 + (x12 << 2)))) // ldr w12, [x17, w12, uxtw #2]
-    x13 = (ld4(m.frame, uint64(x7 - m.frameBase + 0 + (x13 << 2)))) // ldr w13, [x7, w13, uxtw #2]
+    x12 = (ld4(framePtr, x17 - frameBase + 0 + (x12 << 2))) // ldr w12, [x17, w12, uxtw #2]
+    x13 = (ld4(framePtr, x7 - frameBase + 0 + (x13 << 2))) // ldr w13, [x7, w13, uxtw #2]
     x11 = ((x11 + x15)) // add w11, w11, w15
     x15 = ((x11 ^ x9)) & 0xffffffff // eor w15, w11, w9
     x11 = 0x5e271eed // movk w11, #0x5e27, lsl #16
@@ -3297,13 +3346,13 @@ func arm64Block(m *arm64Mem) {
     x9 = ((x12 ^ x13)) // eor w9, w12, w13
     x11 = ((x10 & 0xff)) // and w11, w10, #0xff
     x12 = (0x53) // mov w12, #0x53
-    x16 = (ld4(m.frame, 0x2628)) // ldr w16, [sp, #0x2628]
+    x16 = (ld4(framePtr, 0x2628)) // ldr w16, [sp, #0x2628]
     x11 = ((x11 ^ x12)) & 0xffffffff // eor w11, w11, w12
     x12 = (x15 >> 16) & 0xff // ubfx w12, w15, #0x10, #8
     x13 = (0xcd) // mov w13, #0xcd
-    x11 = (ld4(m.frame, uint64(x3 - m.frameBase + 0 + (x11 << 2)))) // ldr w11, [x3, w11, uxtw #2]
+    x11 = (ld4(framePtr, x3 - frameBase + 0 + (x11 << 2))) // ldr w11, [x3, w11, uxtw #2]
     x12 = ((x12 ^ x13)) & 0xffffffff // eor w12, w12, w13
-    x12 = (ld4(m.frame, uint64(x0 - m.frameBase + 0 + (x12 << 2)))) // ldr w12, [x0, w12, uxtw #2]
+    x12 = (ld4(framePtr, x0 - frameBase + 0 + (x12 << 2))) // ldr w12, [x0, w12, uxtw #2]
     x13 = 0x16651942 // movk w13, #0x1665, lsl #16
     x13 = ((x16 + x13)) // add w13, w16, w13
     x9 = ((x9 ^ x13)) // eor w9, w9, w13
@@ -3317,20 +3366,20 @@ func arm64Block(m *arm64Mem) {
     x12 = (0x86) // mov w12, #0x86
     x11 = ((x11 ^ x20)) & 0xffffffff // eor w11, w11, w20
     x8 = ((x8 ^ x12)) & 0xffffffff // eor w8, w8, w12
-    x2 = (ld4(m.frame, uint64(x0 - m.frameBase + 0 + (x9 << 2)))) // ldr w2, [x0, w9, uxtw #2]
-    x9 = (ld4(m.frame, uint64(x3 - m.frameBase + 0 + (x11 << 2)))) // ldr w9, [x3, w11, uxtw #2]
-    x12 = (ld4(m.frame, uint64(x7 - m.frameBase + 0 + (x8 << 2)))) // ldr w12, [x7, w8, uxtw #2]
+    x2 = (ld4(framePtr, x0 - frameBase + 0 + (x9 << 2))) // ldr w2, [x0, w9, uxtw #2]
+    x9 = (ld4(framePtr, x3 - frameBase + 0 + (x11 << 2))) & 0xffffffff // ldr w9, [x3, w11, uxtw #2]
+    x12 = (ld4(framePtr, x7 - frameBase + 0 + (x8 << 2))) // ldr w12, [x7, w8, uxtw #2]
     x8 = ((x10 >> 24)) // lsr w8, w10, #0x18
     x11 = (x10 >> 16) & 0xff // ubfx w11, w10, #0x10, #8
     x10 = (x10 >> 8) & 0xff // ubfx w10, w10, #8, #8
     x8 = ((x8 ^ 0xc0)) & 0xffffffff // eor w8, w8, #0xc0
     x10 = ((x10 ^ 0x80)) & 0xffffffff // eor w10, w10, #0x80
-    x5 = (ld4(m.frame, uint64(x17 - m.frameBase + 0 + (x8 << 2)))) // ldr w5, [x17, w8, uxtw #2]
-    x8 = (ld4(m.frame, uint64(x7 - m.frameBase + 0 + (x10 << 2)))) // ldr w8, [x7, w10, uxtw #2]
+    x5 = (ld4(framePtr, x17 - frameBase + 0 + (x8 << 2))) // ldr w5, [x17, w8, uxtw #2]
+    x8 = (ld4(framePtr, x7 - frameBase + 0 + (x10 << 2))) & 0xffffffff // ldr w8, [x7, w10, uxtw #2]
     x11 = ((x11 ^ 0xc0)) & 0xffffffff // eor w11, w11, #0xc0
-    st4(m.frame, 0x2628, x9) // str w9, [sp, #0x2628]
-    x16 = (ld4(m.frame, uint64(x0 - m.frameBase + 0 + (x11 << 2)))) // ldr w16, [x0, w11, uxtw #2]
-    st4(m.frame, 0x2610, x8) // str w8, [sp, #0x2610]
+    st4(framePtr, 0x2628, x9) // str w9, [sp, #0x2628]
+    x16 = (ld4(framePtr, x0 - frameBase + 0 + (x11 << 2))) // ldr w16, [x0, w11, uxtw #2]
+    st4(framePtr, 0x2610, x8) // str w8, [sp, #0x2610]
     x8 = ((x14 & 0xff)) // and w8, w14, #0xff
     x11 = ((x14 >> 24)) // lsr w11, w14, #0x18
     x13 = (x14 >> 16) & 0xff // ubfx w13, w14, #0x10, #8
@@ -3338,90 +3387,90 @@ func arm64Block(m *arm64Mem) {
     x9 = (0x19) // mov w9, #0x19
     x8 = ((x8 ^ x14)) & 0xffffffff // eor w8, w8, w14
     x13 = ((x13 ^ x9)) & 0xffffffff // eor w13, w13, w9
-    x6 = (ld4(m.frame, uint64(x3 - m.frameBase + 0 + (x8 << 2)))) // ldr w6, [x3, w8, uxtw #2]
-    x8 = (ld4(m.frame, uint64(x0 - m.frameBase + 0 + (x13 << 2)))) // ldr w8, [x0, w13, uxtw #2]
+    x6 = (ld4(framePtr, x3 - frameBase + 0 + (x8 << 2))) // ldr w6, [x3, w8, uxtw #2]
+    x8 = (ld4(framePtr, x0 - frameBase + 0 + (x13 << 2))) & 0xffffffff // ldr w8, [x0, w13, uxtw #2]
     x14 = (x15 >> 8) & 0xff // ubfx w14, w15, #8, #8
     x11 = ((x11 ^ 0x7f)) & 0xffffffff // eor w11, w11, #0x7f
-    x1 = (ld4(m.frame, uint64(x17 - m.frameBase + 0 + (x11 << 2)))) // ldr w1, [x17, w11, uxtw #2]
-    st4(m.frame, 0x2630, x8) // str w8, [sp, #0x2630]
+    x1 = (ld4(framePtr, x17 - frameBase + 0 + (x11 << 2))) // ldr w1, [x17, w11, uxtw #2]
+    st4(framePtr, 0x2630, x8) // str w8, [sp, #0x2630]
     x8 = (0x90) // mov w8, #0x90
     x8 = ((x8 ^ ((x15) >> 24))) & 0xffffffff // eor w8, w8, w15, lsr #24
-    x8 = (ld4(m.frame, uint64(x17 - m.frameBase + 0 + (x8 << 2)))) // ldr w8, [x17, w8, uxtw #2]
-    x17 = ld8(m.frame, 0x2410) // ldr x17, [sp, #0x2410]
-    x9 = ld8(m.frame, 0x27a8) // ldr x9, [sp, #0x27a8]
+    x8 = (ld4(framePtr, x17 - frameBase + 0 + (x8 << 2))) & 0xffffffff // ldr w8, [x17, w8, uxtw #2]
+    x17 = ld8(framePtr, 0x2410) // ldr x17, [sp, #0x2410]
+    x9 = ld8(framePtr, 0x27a8) // ldr x9, [sp, #0x27a8]
     x15 = ((x15 & 0xff)) // and w15, w15, #0xff
-    st4(m.frame, 0x2638, x8) // str w8, [sp, #0x2638]
+    st4(framePtr, 0x2638, x8) // str w8, [sp, #0x2638]
     x8 = (0xca) // mov w8, #0xca
     x8 = ((x14 ^ x8)) & 0xffffffff // eor w8, w14, w8
-    x14 = (ld4(m.frame, 0x2668)) // ldr w14, [sp, #0x2668]
-    x7 = (ld4(m.frame, uint64(x7 - m.frameBase + 0 + (x8 << 2)))) // ldr w7, [x7, w8, uxtw #2]
-    x8 = ld8(m.frame, 0x1f38) // ldr x8, [sp, #0x1f38]
+    x14 = (ld4(framePtr, 0x2668)) // ldr w14, [sp, #0x2668]
+    x7 = (ld4(framePtr, x7 - frameBase + 0 + (x8 << 2))) // ldr w7, [x7, w8, uxtw #2]
+    x8 = ld8(framePtr, 0x1f38) // ldr x8, [sp, #0x1f38]
     x15 = ((x15 ^ 0x30)) & 0xffffffff // eor w15, w15, #0x30
     x14 = ((x14 ^ ((x4) >> 24))) // eor w14, w14, w4, lsr #24
     x14 = ((x14 ^ 0x7f)) & 0xffffffff // eor w14, w14, #0x7f
     x14 = (x14 & 0xff) // and x14, x14, #0xff
-    x14 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x14))) // ldrb w14, [x17, x14]
-    x0 = (ld4(m.frame, uint64(x3 - m.frameBase + 0 + (x15 << 2)))) // ldr w0, [x3, w15, uxtw #2]
-    x20 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x8))) // ldrb w20, [x9, x8]
-    x8 = ld8(m.frame, 0x1f30) // ldr x8, [sp, #0x1f30]
+    x14 = (ld1(framePtr, x17 - frameBase + 0 + x14)) // ldrb w14, [x17, x14]
+    x0 = (ld4(framePtr, x3 - frameBase + 0 + (x15 << 2))) // ldr w0, [x3, w15, uxtw #2]
+    x20 = (ld1(framePtr, x9 - frameBase + 0 + x8)) // ldrb w20, [x9, x8]
+    x8 = ld8(framePtr, 0x1f30) // ldr x8, [sp, #0x1f30]
     x19 = ((x14 ^ x30)) // eor w19, w14, w30
-    x14 = ld8(m.frame, 0x1f18) // ldr x14, [sp, #0x1f18]
-    x25 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x22))) & 0xffffffff // ldrb w25, [x9, x22]
-    x21 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x8))) // ldrb w21, [x9, x8]
-    x8 = ld8(m.frame, 0x1f28) // ldr x8, [sp, #0x1f28]
-    x11 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x14))) // ldrb w11, [x9, x14]
-    x14 = ld8(m.frame, 0x2330) // ldr x14, [sp, #0x2330]
-    x22 = ld8(m.frame, 0x1ef8) // ldr x22, [sp, #0x1ef8]
-    x23 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x8))) // ldrb w23, [x9, x8]
-    x8 = ld8(m.frame, 0x1f48) // ldr x8, [sp, #0x1f48]
-    x15 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x14))) // ldrb w15, [x9, x14]
-    x14 = ld8(m.frame, 0x1f10) // ldr x14, [sp, #0x1f10]
-    x26 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x22))) // ldrb w26, [x9, x22]
-    x22 = ld8(m.frame, 0x1ef0) // ldr x22, [sp, #0x1ef0]
-    x13 = ld8(m.frame, 0x1ec8) // ldr x13, [sp, #0x1ec8]
-    x3 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x14))) // ldrb w3, [x9, x14]
-    x14 = ld8(m.frame, 0x1f08) // ldr x14, [sp, #0x1f08]
-    x10 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x8))) // ldrb w10, [x9, x8]
-    x27 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x22))) & 0xffffffff // ldrb w27, [x9, x22]
-    x8 = ld8(m.frame, 0x2758) // ldr x8, [sp, #0x2758]
-    x24 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x14))) & 0xffffffff // ldrb w24, [x9, x14]
-    x14 = ld8(m.frame, 0x2360) // ldr x14, [sp, #0x2360]
+    x14 = ld8(framePtr, 0x1f18) // ldr x14, [sp, #0x1f18]
+    x25 = (ld1(framePtr, x9 - frameBase + 0 + x22)) & 0xffffffff // ldrb w25, [x9, x22]
+    x21 = (ld1(framePtr, x9 - frameBase + 0 + x8)) // ldrb w21, [x9, x8]
+    x8 = ld8(framePtr, 0x1f28) // ldr x8, [sp, #0x1f28]
+    x11 = (ld1(framePtr, x9 - frameBase + 0 + x14)) // ldrb w11, [x9, x14]
+    x14 = ld8(framePtr, 0x2330) // ldr x14, [sp, #0x2330]
+    x22 = ld8(framePtr, 0x1ef8) // ldr x22, [sp, #0x1ef8]
+    x23 = (ld1(framePtr, x9 - frameBase + 0 + x8)) // ldrb w23, [x9, x8]
+    x8 = ld8(framePtr, 0x1f48) // ldr x8, [sp, #0x1f48]
+    x15 = (ld1(framePtr, x9 - frameBase + 0 + x14)) // ldrb w15, [x9, x14]
+    x14 = ld8(framePtr, 0x1f10) // ldr x14, [sp, #0x1f10]
+    x26 = (ld1(framePtr, x9 - frameBase + 0 + x22)) // ldrb w26, [x9, x22]
+    x22 = ld8(framePtr, 0x1ef0) // ldr x22, [sp, #0x1ef0]
+    x13 = ld8(framePtr, 0x1ec8) // ldr x13, [sp, #0x1ec8]
+    x3 = (ld1(framePtr, x9 - frameBase + 0 + x14)) // ldrb w3, [x9, x14]
+    x14 = ld8(framePtr, 0x1f08) // ldr x14, [sp, #0x1f08]
+    x10 = (ld1(framePtr, x9 - frameBase + 0 + x8)) // ldrb w10, [x9, x8]
+    x27 = (ld1(framePtr, x9 - frameBase + 0 + x22)) & 0xffffffff // ldrb w27, [x9, x22]
+    x8 = ld8(framePtr, 0x2758) // ldr x8, [sp, #0x2758]
+    x24 = (ld1(framePtr, x9 - frameBase + 0 + x14)) & 0xffffffff // ldrb w24, [x9, x14]
+    x14 = ld8(framePtr, 0x2360) // ldr x14, [sp, #0x2360]
     x22 = (0x54) // mov w22, #0x54
     x5 = ((x5 ^ x6)) // eor w5, w5, w6
     x2 = ((x5 ^ x2)) // eor w2, w5, w2
-    x14 = (ld1(m.frame, uint64(x9 - m.frameBase + 0 + x14))) // ldrb w14, [x9, x14]
-    st1(m.blk, uint64(x13 + 0 + x28 - m.blkBase), x19) // strb w19, [x13, x28]
-    x19 = (ld4(m.frame, 0x2670)) // ldr w19, [sp, #0x2670]
+    x14 = (ld1(framePtr, x9 - frameBase + 0 + x14)) // ldrb w14, [x9, x14]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x28 - m.blkBase), x19) // strb w19, [x13, x28]
+    x19 = (ld4(framePtr, 0x2670)) // ldr w19, [sp, #0x2670]
     x9 = 0x56c1cad // movk w9, #0x56c, lsl #16
     x6 = (0x1c4) // mov w6, #0x1c4
     x19 = ((x19 ^ ((x4) >> 16))) // eor w19, w19, w4, lsr #16
     x19 = ((x19 ^ 0xe)) & 0xffffffff // eor w19, w19, #0xe
     x19 = (x19 & 0xff) // and x19, x19, #0xff
-    x19 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x19))) // ldrb w19, [x17, x19]
+    x19 = (ld1(framePtr, x17 - frameBase + 0 + x19)) // ldrb w19, [x17, x19]
     x16 = ((x1 ^ x16)) // eor w16, w1, w16
     x12 = ((x16 ^ x12)) // eor w12, w16, w12
     x12 = ((x12 ^ x0)) // eor w12, w12, w0
     x19 = ((x19 ^ x30)) // eor w19, w19, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x19) // strb w19, [x13, x8]
-    x19 = (ld4(m.frame, 0x2678)) // ldr w19, [sp, #0x2678]
-    x8 = ld8(m.frame, 0x2560) // ldr x8, [sp, #0x2560]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x19) // strb w19, [x13, x8]
+    x19 = (ld4(framePtr, 0x2678)) // ldr w19, [sp, #0x2678]
+    x8 = ld8(framePtr, 0x2560) // ldr x8, [sp, #0x2560]
     x1 = 0x51c6e639 // movk w1, #0x51c6, lsl #16
     x19 = ((x19 ^ ((x4) >> 8))) // eor w19, w19, w4, lsr #8
     x19 = ((x19 ^ 0x20)) & 0xffffffff // eor w19, w19, #0x20
     x19 = (x19 & 0xff) // and x19, x19, #0xff
-    x19 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x19))) // ldrb w19, [x17, x19]
+    x19 = (ld1(framePtr, x17 - frameBase + 0 + x19)) // ldrb w19, [x17, x19]
     x0 = 0x7440e388 // movk w0, #0x7440, lsl #16
     x19 = ((x19 ^ x30)) // eor w19, w19, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x19) // strb w19, [x13, x8]
-    x19 = (ld4(m.frame, 0x2680)) // ldr w19, [sp, #0x2680]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x19) // strb w19, [x13, x8]
+    x19 = (ld4(framePtr, 0x2680)) // ldr w19, [sp, #0x2680]
     x8 = (0xb7) // mov w8, #0xb7
     x4 = ((x19 ^ x4)) // eor w4, w19, w4
     x4 = ((x4 ^ x8)) & 0xffffffff // eor w4, w4, w8
     x4 = (x4 & 0xff) // and x4, x4, #0xff
-    x4 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x4))) // ldrb w4, [x17, x4]
-    x8 = ld8(m.frame, 0x2540) // ldr x8, [sp, #0x2540]
+    x4 = (ld1(framePtr, x17 - frameBase + 0 + x4)) // ldrb w4, [x17, x4]
+    x8 = ld8(framePtr, 0x2540) // ldr x8, [sp, #0x2540]
     x4 = ((x4 ^ x30)) // eor w4, w4, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x4) // strb w4, [x13, x8]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x4) // strb w4, [x13, x8]
     x4 = ((x21 ^ x22)) // eor w4, w21, w22
     x8 = 0x19275e // movk w8, #0x19, lsl #16
     x19 = ((x8 + x4)) // add w19, w8, w4
@@ -3469,7 +3518,7 @@ func arm64Block(m *arm64Mem) {
     x21 = ((x8 & ((x4) << 1))) // and w21, w8, w4, lsl #1
     x4 = ((x4 + x22)) // add w4, w4, w22
     x4 = ((x4 - x21)) // sub w4, w4, w21
-    x21 = (ld4(m.frame, 0x20d0)) // ldr w21, [sp, #0x20d0]
+    x21 = (ld4(framePtr, 0x20d0)) // ldr w21, [sp, #0x20d0]
     x19 = ((x19 ^ x9)) // eor w19, w19, w9
     x4 = ((x4 ^ x22)) // eor w4, w4, w22
     x4 = ((x4 | x19)) // orr w4, w4, w19
@@ -3477,7 +3526,7 @@ func arm64Block(m *arm64Mem) {
     x19 = ((x8 + x4)) // add w19, w8, w4
     x4 = ((x21 & ((x4) << 1))) // and w4, w21, w4, lsl #1
     x4 = ((x19 - x4)) // sub w4, w19, w4
-    x19 = (ld4(m.frame, 0x2088)) // ldr w19, [sp, #0x2088]
+    x19 = (ld4(framePtr, 0x2088)) // ldr w19, [sp, #0x2088]
     x8 = 0xa14fe700 // movk w8, #0xa14f, lsl #16
     x4 = ((x8 + ((x4) << 8))) // add w4, w8, w4, lsl #8
     x4 = ((x4 ^ x19)) // eor w4, w4, w19
@@ -3495,50 +3544,50 @@ func arm64Block(m *arm64Mem) {
     x8 = 0x794b1314 // movk w8, #0x794b, lsl #16
     x4 = ((x4 + x8)) // add w4, w4, w8
     x2 = ((x2 ^ x4)) // eor w2, w2, w4
-    x4 = (ld4(m.frame, 0x2688)) // ldr w4, [sp, #0x2688]
+    x4 = (ld4(framePtr, 0x2688)) // ldr w4, [sp, #0x2688]
     x2 = ((x2 ^ x7)) // eor w2, w2, w7
-    x8 = ld8(m.frame, 0x2760) // ldr x8, [sp, #0x2760]
+    x8 = ld8(framePtr, 0x2760) // ldr x8, [sp, #0x2760]
     x9 = (0x54) // mov w9, #0x54
     x4 = ((x4 ^ ((x2) >> 24))) // eor w4, w4, w2, lsr #24
     x4 = ((x4 ^ 0x10)) & 0xffffffff // eor w4, w4, #0x10
     x4 = (x4 & 0xff) // and x4, x4, #0xff
-    x4 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x4))) // ldrb w4, [x17, x4]
+    x4 = (ld1(framePtr, x17 - frameBase + 0 + x4)) // ldrb w4, [x17, x4]
     x19 = 0x4d8b6eab // movk w19, #0x4d8b, lsl #16
     x4 = ((x4 ^ x30)) // eor w4, w4, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x4) // strb w4, [x13, x8]
-    x4 = (ld4(m.frame, 0x2698)) // ldr w4, [sp, #0x2698]
-    x8 = ld8(m.frame, 0x2548) // ldr x8, [sp, #0x2548]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x4) // strb w4, [x13, x8]
+    x4 = (ld4(framePtr, 0x2698)) // ldr w4, [sp, #0x2698]
+    x8 = ld8(framePtr, 0x2548) // ldr x8, [sp, #0x2548]
     x21 = 0x24fafbe2 // movk w21, #0x24fa, lsl #16
     x3 = ((x3 ^ x9)) & 0xffffffff // eor w3, w3, w9
     x4 = ((x4 ^ ((x2) >> 16))) // eor w4, w4, w2, lsr #16
     x4 = ((x4 ^ 0x20)) & 0xffffffff // eor w4, w4, #0x20
     x4 = (x4 & 0xff) // and x4, x4, #0xff
-    x4 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x4))) // ldrb w4, [x17, x4]
+    x4 = (ld1(framePtr, x17 - frameBase + 0 + x4)) // ldrb w4, [x17, x4]
     x20 = 0x32b59320 // movk w20, #0x32b5, lsl #16
     x4 = ((x4 ^ x30)) // eor w4, w4, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x4) // strb w4, [x13, x8]
-    x4 = (ld4(m.frame, 0x2690)) // ldr w4, [sp, #0x2690]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x4) // strb w4, [x13, x8]
+    x4 = (ld4(framePtr, 0x2690)) // ldr w4, [sp, #0x2690]
     x8 = (0x2a) // mov w8, #0x2a
     x7 = 0x6893a6c5 // movk w7, #0x6893, lsl #16
     x22 = (0x54) & 0xffffffff // mov w22, #0x54
     x4 = ((x4 ^ ((x2) >> 8))) // eor w4, w4, w2, lsr #8
     x4 = ((x4 ^ x8)) & 0xffffffff // eor w4, w4, w8
     x4 = (x4 & 0xff) // and x4, x4, #0xff
-    x4 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x4))) // ldrb w4, [x17, x4]
-    x8 = ld8(m.frame, 0x2550) // ldr x8, [sp, #0x2550]
+    x4 = (ld1(framePtr, x17 - frameBase + 0 + x4)) // ldrb w4, [x17, x4]
+    x8 = ld8(framePtr, 0x2550) // ldr x8, [sp, #0x2550]
     x15 = ((x15 ^ x22)) & 0xffffffff // eor w15, w15, w22
     x14 = ((x14 ^ x22)) & 0xffffffff // eor w14, w14, w22
     x4 = ((x4 ^ x30)) // eor w4, w4, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x4) // strb w4, [x13, x8]
-    x4 = (ld4(m.frame, 0x26a0)) // ldr w4, [sp, #0x26a0]
-    x8 = ld8(m.frame, 0x2770) // ldr x8, [sp, #0x2770]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x4) // strb w4, [x13, x8]
+    x4 = (ld4(framePtr, 0x26a0)) // ldr w4, [sp, #0x26a0]
+    x8 = ld8(framePtr, 0x2770) // ldr x8, [sp, #0x2770]
     x2 = ((x4 ^ x2)) // eor w2, w4, w2
     x2 = ((x2 ^ 0xffffffe1)) & 0xffffffff // eor w2, w2, #0xffffffe1
     x2 = (x2 & 0xff) // and x2, x2, #0xff
-    x2 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x2))) // ldrb w2, [x17, x2]
+    x2 = (ld1(framePtr, x17 - frameBase + 0 + x2)) // ldrb w2, [x17, x2]
     x4 = (0xec) // mov w4, #0xec
     x2 = ((x2 ^ x30)) // eor w2, w2, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x2) // strb w2, [x13, x8]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x2) // strb w2, [x13, x8]
     x2 = ((x27 ^ x9)) // eor w2, w27, w9
     x4 = ((x4 & ((x2) << 1))) // and w4, w4, w2, lsl #1
     x2 = ((x2 - x4)) // sub w2, w2, w4
@@ -3580,7 +3629,7 @@ func arm64Block(m *arm64Mem) {
     x2 = ((x2 + x6)) // add w2, w2, w6
     x2 = ((x2 - x3)) // sub w2, w2, w3
     x3 = ((x4 ^ x19)) // eor w3, w4, w19
-    x4 = (ld4(m.frame, 0x2070)) // ldr w4, [sp, #0x2070]
+    x4 = (ld4(framePtr, 0x2070)) // ldr w4, [sp, #0x2070]
     x2 = ((x2 ^ x6)) // eor w2, w2, w6
     x2 = ((x2 | x3)) // orr w2, w2, w3
     x8 = 0x3e2a12 // movk w8, #0x3e, lsl #16
@@ -3607,43 +3656,43 @@ func arm64Block(m *arm64Mem) {
     x8 = 0x1fc1fec2 // movk w8, #0x1fc1, lsl #16
     x16 = ((x2 + x8)) // add w16, w2, w8
     x12 = ((x12 ^ x16)) // eor w12, w12, w16
-    x16 = (ld4(m.frame, 0x26b0)) // ldr w16, [sp, #0x26b0]
+    x16 = (ld4(framePtr, 0x26b0)) // ldr w16, [sp, #0x26b0]
     x8 = (0x76) // mov w8, #0x76
     x9 = (0x7a) // mov w9, #0x7a
     x16 = ((x16 ^ ((x12) >> 24))) // eor w16, w16, w12, lsr #24
     x16 = ((x16 ^ x8)) & 0xffffffff // eor w16, w16, w8
     x16 = (x16 & 0xff) // and x16, x16, #0xff
-    x16 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x16))) // ldrb w16, [x17, x16]
-    x8 = ld8(m.frame, 0x27b0) // ldr x8, [sp, #0x27b0]
+    x16 = (ld1(framePtr, x17 - frameBase + 0 + x16)) // ldrb w16, [x17, x16]
+    x8 = ld8(framePtr, 0x27b0) // ldr x8, [sp, #0x27b0]
     x2 = 0x22f62e93 // movk w2, #0x22f6, lsl #16
     x16 = ((x16 ^ x30)) // eor w16, w16, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x16) // strb w16, [x13, x8]
-    x16 = (ld4(m.frame, 0x26b8)) // ldr w16, [sp, #0x26b8]
-    x8 = ld8(m.frame, 0x2780) // ldr x8, [sp, #0x2780]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x16) // strb w16, [x13, x8]
+    x16 = (ld4(framePtr, 0x26b8)) // ldr w16, [sp, #0x26b8]
+    x8 = ld8(framePtr, 0x2780) // ldr x8, [sp, #0x2780]
     x16 = ((x16 ^ ((x12) >> 16))) // eor w16, w16, w12, lsr #16
     x16 = ((x16 ^ 0xaaaaaaaa)) & 0xffffffff // eor w16, w16, #0xaaaaaaaa
     x16 = (x16 & 0xff) // and x16, x16, #0xff
-    x16 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x16))) // ldrb w16, [x17, x16]
+    x16 = (ld1(framePtr, x17 - frameBase + 0 + x16)) // ldrb w16, [x17, x16]
     x16 = ((x16 ^ x30)) // eor w16, w16, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x16) // strb w16, [x13, x8]
-    x16 = (ld4(m.frame, 0x26a8)) // ldr w16, [sp, #0x26a8]
-    x8 = ld8(m.frame, 0x27c0) // ldr x8, [sp, #0x27c0]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x16) // strb w16, [x13, x8]
+    x16 = (ld4(framePtr, 0x26a8)) // ldr w16, [sp, #0x26a8]
+    x8 = ld8(framePtr, 0x27c0) // ldr x8, [sp, #0x27c0]
     x16 = ((x16 ^ ((x12) >> 8))) // eor w16, w16, w12, lsr #8
     x16 = ((x16 ^ 0xffffffc7)) & 0xffffffff // eor w16, w16, #0xffffffc7
     x16 = (x16 & 0xff) // and x16, x16, #0xff
-    x16 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x16))) // ldrb w16, [x17, x16]
+    x16 = (ld1(framePtr, x17 - frameBase + 0 + x16)) // ldrb w16, [x17, x16]
     x16 = ((x16 ^ x30)) // eor w16, w16, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x16) // strb w16, [x13, x8]
-    x16 = (ld4(m.frame, 0x26c0)) // ldr w16, [sp, #0x26c0]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x16) // strb w16, [x13, x8]
+    x16 = (ld4(framePtr, 0x26c0)) // ldr w16, [sp, #0x26c0]
     x8 = (0x37) // mov w8, #0x37
     x12 = ((x16 ^ x12)) // eor w12, w16, w12
     x12 = ((x12 ^ x8)) & 0xffffffff // eor w12, w12, w8
     x12 = (x12 & 0xff) // and x12, x12, #0xff
-    x12 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x12))) // ldrb w12, [x17, x12]
-    x8 = ld8(m.frame, 0x2790) // ldr x8, [sp, #0x2790]
+    x12 = (ld1(framePtr, x17 - frameBase + 0 + x12)) // ldrb w12, [x17, x12]
+    x8 = ld8(framePtr, 0x2790) // ldr x8, [sp, #0x2790]
     x16 = (0x72) // mov w16, #0x72
     x12 = ((x12 ^ x30)) // eor w12, w12, w30
-    st1(m.blk, uint64(x13 + 0 + x8 - m.blkBase), x12) // strb w12, [x13, x8]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x8 - m.blkBase), x12) // strb w12, [x13, x8]
     x8 = ((x10 ^ x22)) // eor w8, w10, w22
     x12 = ((x9 & ((x8) << 1))) // and w12, w9, w8, lsl #1
     x8 = ((x8 - x12)) // sub w8, w8, w12
@@ -3684,7 +3733,7 @@ func arm64Block(m *arm64Mem) {
     x9 = 0xc0fc14a // movk w9, #0xc0f, lsl #16
     x8 = ((x8 + x9)) // add w8, w8, w9
     x8 = ((x8 - x15)) // sub w8, w8, w15
-    x15 = (ld4(m.frame, 0x20b8)) // ldr w15, [sp, #0x20b8]
+    x15 = (ld4(framePtr, 0x20b8)) // ldr w15, [sp, #0x20b8]
     x14 = ((x14 ^ x0)) // eor w14, w14, w0
     x8 = ((x8 ^ x9)) // eor w8, w8, w9
     x8 = ((x8 | x14)) // orr w8, w8, w14
@@ -3694,7 +3743,7 @@ func arm64Block(m *arm64Mem) {
     x8 = ((x14 - x8)) // sub w8, w14, w8
     x9 = 0xbe83b100 // movk w9, #0xbe83, lsl #16
     x8 = ((x9 + ((x8) << 8))) // add w8, w9, w8, lsl #8
-    x14 = (ld4(m.frame, 0x2068)) // ldr w14, [sp, #0x2068]
+    x14 = (ld4(framePtr, 0x2068)) // ldr w14, [sp, #0x2068]
     x9 = 0x8e209600 // movk w9, #0x8e20, lsl #16
     x8 = ((x8 ^ x9)) // eor w8, w8, w9
     x9 = 0x7eefeb5 // movk w9, #0x7ee, lsl #16
@@ -3706,98 +3755,98 @@ func arm64Block(m *arm64Mem) {
     x8 = ((x8 | x12)) // orr w8, w8, w12
     x9 = 0x722a9cc8 // movk w9, #0x722a, lsl #16
     x12 = ((x9 & ((x8) << 1))) // and w12, w9, w8, lsl #1
-    x9 = (ld4(m.frame, 0x2638)) // ldr w9, [sp, #0x2638]
-    x10 = (ld4(m.frame, 0x2610)) // ldr w10, [sp, #0x2610]
+    x9 = (ld4(framePtr, 0x2638)) // ldr w9, [sp, #0x2638]
+    x10 = (ld4(framePtr, 0x2610)) // ldr w10, [sp, #0x2610]
     x8 = ((x8 - x12)) // sub w8, w8, w12
     x10 = ((x10 ^ x9)) // eor w10, w10, w9
-    x9 = (ld4(m.frame, 0x2630)) // ldr w9, [sp, #0x2630]
+    x9 = (ld4(framePtr, 0x2630)) // ldr w9, [sp, #0x2630]
     x11 = 0x1c47d96d // movk w11, #0x1c47, lsl #16
     x12 = 0x388fb2da // movk w12, #0x388f, lsl #16
     x10 = ((x10 ^ x9)) // eor w10, w10, w9
-    x9 = (ld4(m.frame, 0x2628)) // ldr w9, [sp, #0x2628]
+    x9 = (ld4(framePtr, 0x2628)) // ldr w9, [sp, #0x2628]
     x9 = ((x10 ^ x9)) // eor w9, w10, w9
     x10 = 0x39154e64 // movk w10, #0x3915, lsl #16
     x8 = ((x8 + x10)) // add w8, w8, w10
     x8 = ((x9 ^ x8)) // eor w8, w9, w8
-    x9 = (ld4(m.frame, 0x26c8)) // ldr w9, [sp, #0x26c8]
+    x9 = (ld4(framePtr, 0x26c8)) // ldr w9, [sp, #0x26c8]
     x10 = (0x50) // mov w10, #0x50
     x9 = ((x9 ^ ((x8) >> 24))) // eor w9, w9, w8, lsr #24
     x9 = ((x9 ^ x10)) & 0xffffffff // eor w9, w9, w10
     x9 = (x9 & 0xff) // and x9, x9, #0xff
-    x9 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x9))) // ldrb w9, [x17, x9]
-    x10 = ld8(m.frame, 0x27d0) // ldr x10, [sp, #0x27d0]
+    x9 = (ld1(framePtr, x17 - frameBase + 0 + x9)) // ldrb w9, [x17, x9]
+    x10 = ld8(framePtr, 0x27d0) // ldr x10, [sp, #0x27d0]
     x9 = ((x9 ^ x30)) // eor w9, w9, w30
-    st1(m.blk, uint64(x13 + 0 + x10 - m.blkBase), x9) // strb w9, [x13, x10]
-    x9 = (ld4(m.frame, 0x26d8)) // ldr w9, [sp, #0x26d8]
-    x10 = ld8(m.frame, 0x2568) // ldr x10, [sp, #0x2568]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x10 - m.blkBase), x9) // strb w9, [x13, x10]
+    x9 = (ld4(framePtr, 0x26d8)) // ldr w9, [sp, #0x26d8]
+    x10 = ld8(framePtr, 0x2568) // ldr x10, [sp, #0x2568]
     x9 = ((x9 ^ ((x8) >> 16))) // eor w9, w9, w8, lsr #16
     x9 = ((x9 ^ 0x7e)) & 0xffffffff // eor w9, w9, #0x7e
     x9 = (x9 & 0xff) // and x9, x9, #0xff
-    x9 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x9))) // ldrb w9, [x17, x9]
+    x9 = (ld1(framePtr, x17 - frameBase + 0 + x9)) // ldrb w9, [x17, x9]
     x9 = ((x9 ^ x30)) // eor w9, w9, w30
-    st1(m.blk, uint64(x13 + 0 + x10 - m.blkBase), x9) // strb w9, [x13, x10]
-    x9 = (ld4(m.frame, 0x26d0)) // ldr w9, [sp, #0x26d0]
-    x10 = ld8(m.frame, 0x2570) // ldr x10, [sp, #0x2570]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x10 - m.blkBase), x9) // strb w9, [x13, x10]
+    x9 = (ld4(framePtr, 0x26d0)) // ldr w9, [sp, #0x26d0]
+    x10 = ld8(framePtr, 0x2570) // ldr x10, [sp, #0x2570]
     x9 = ((x9 ^ ((x8) >> 8))) // eor w9, w9, w8, lsr #8
     x9 = ((x9 ^ 0x77777777)) & 0xffffffff // eor w9, w9, #0x77777777
     x9 = (x9 & 0xff) // and x9, x9, #0xff
-    x9 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x9))) // ldrb w9, [x17, x9]
+    x9 = (ld1(framePtr, x17 - frameBase + 0 + x9)) // ldrb w9, [x17, x9]
     x9 = ((x9 ^ x30)) // eor w9, w9, w30
-    st1(m.blk, uint64(x13 + 0 + x10 - m.blkBase), x9) // strb w9, [x13, x10]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x10 - m.blkBase), x9) // strb w9, [x13, x10]
     x9 = ((x28 << 1)) // lsl w9, w28, #1
     x9 = ((x9 + 0x20)) // add w9, w9, #0x20
     x10 = ((x11 + x28)) // add w10, w11, w28
     x9 = ((x9 & x12)) // and w9, w9, w12
     x9 = ((x10 - x9)) // sub w9, w10, w9
-    x10 = (ld4(m.frame, 0x2230)) & 0xffffffff // ldr w10, [sp, #0x2230]
+    x10 = (ld4(framePtr, 0x2230)) & 0xffffffff // ldr w10, [sp, #0x2230]
     x12 = ((x9 + 0x10)) // add w12, w9, #0x10
     x9 = ((x12 ^ x11)) & 0xffffffff // eor w9, w12, w11
-    x11 = (ld4(m.frame, 0x2658)) // ldr w11, [sp, #0x2658]
+    x11 = (ld4(framePtr, 0x2658)) // ldr w11, [sp, #0x2658]
     flN, flZ, flC, flV = setFlagsSub(x9, x10, 1) // cmp w9, w10
-    x10 = (ld4(m.frame, 0x26e0)) // ldr w10, [sp, #0x26e0]
+    x10 = (ld4(framePtr, 0x26e0)) // ldr w10, [sp, #0x26e0]
     x8 = ((x10 ^ x8)) // eor w8, w10, w8
     x10 = (0x91) // mov w10, #0x91
     x8 = ((x8 ^ x10)) & 0xffffffff // eor w8, w8, w10
     x8 = (x8 & 0xff) // and x8, x8, #0xff
-    x10 = (ld1(m.frame, uint64(x17 - m.frameBase + 0 + x8))) // ldrb w10, [x17, x8]
+    x10 = (ld1(framePtr, x17 - frameBase + 0 + x8)) // ldrb w10, [x17, x8]
     x8 = (b2i(flZ)) // cset w8, eq
-    x8 = ((x11 + ((x8) << 2))) // add w8, w11, w8, lsl #2
-    x11 = ld8(m.frame, 0x2750) // ldr x11, [sp, #0x2750]
+    x8 = ((x11 + ((x8) << 2))) & 0xffffffff // add w8, w11, w8, lsl #2
+    x11 = ld8(framePtr, 0x2750) // ldr x11, [sp, #0x2750]
     x10 = ((x10 ^ x30)) // eor w10, w10, w30
-    st4(m.frame, 0x2658, x8) // str w8, [sp, #0x2658]
-    st1(m.blk, uint64(x13 + 0 + x11 - m.blkBase), x10) // strb w10, [x13, x11]
-    x10 = (ld4(m.frame, 0x25d0)) // ldr w10, [sp, #0x25d0]
-    st4(m.frame, 0x26b8, x10) // str w10, [sp, #0x26b8]
-    x10 = (ld4(m.frame, 0x25e8)) // ldr w10, [sp, #0x25e8]
-    st4(m.frame, 0x26b0, x10) // str w10, [sp, #0x26b0]
-    x10 = (ld4(m.frame, 0x25c0)) // ldr w10, [sp, #0x25c0]
-    st4(m.frame, 0x2688, x10) // str w10, [sp, #0x2688]
-    x10 = (ld4(m.frame, 0x27f0)) // ldr w10, [sp, #0x27f0]
-    st4(m.frame, 0x2680, x10) // str w10, [sp, #0x2680]
-    x10 = (ld4(m.frame, 0x2580)) // ldr w10, [sp, #0x2580]
-    st4(m.frame, 0x2698, x10) // str w10, [sp, #0x2698]
-    x10 = (ld4(m.frame, 0x2640)) // ldr w10, [sp, #0x2640]
-    st4(m.frame, 0x26d8, x10) // str w10, [sp, #0x26d8]
-    x10 = (ld4(m.frame, 0x25a8)) // ldr w10, [sp, #0x25a8]
-    st4(m.frame, 0x2670, x10) // str w10, [sp, #0x2670]
-    x10 = (ld4(m.frame, 0x2740)) // ldr w10, [sp, #0x2740]
-    st4(m.frame, 0x26c0, x10) // str w10, [sp, #0x26c0]
-    x10 = (ld4(m.frame, 0x27e0)) // ldr w10, [sp, #0x27e0]
-    st4(m.frame, 0x26e0, x10) // str w10, [sp, #0x26e0]
-    x10 = (ld4(m.frame, 0x25c8)) // ldr w10, [sp, #0x25c8]
-    st4(m.frame, 0x2678, x10) // str w10, [sp, #0x2678]
-    x10 = (ld4(m.frame, 0x25d8)) // ldr w10, [sp, #0x25d8]
-    st4(m.frame, 0x26a8, x10) // str w10, [sp, #0x26a8]
-    x10 = (ld4(m.frame, 0x2738)) // ldr w10, [sp, #0x2738]
-    st4(m.frame, 0x26d0, x10) // str w10, [sp, #0x26d0]
-    x10 = (ld4(m.frame, 0x25f8)) // ldr w10, [sp, #0x25f8]
-    st4(m.frame, 0x2668, x10) // str w10, [sp, #0x2668]
-    x10 = (ld4(m.frame, 0x25b0)) // ldr w10, [sp, #0x25b0]
-    st4(m.frame, 0x26c8, x10) // str w10, [sp, #0x26c8]
-    x10 = (ld4(m.frame, 0x2748)) // ldr w10, [sp, #0x2748]
-    st4(m.frame, 0x26a0, x10) // str w10, [sp, #0x26a0]
-    x10 = (ld4(m.frame, 0x2648)) // ldr w10, [sp, #0x2648]
-    st4(m.frame, 0x2690, x10) // str w10, [sp, #0x2690]
+    st4(framePtr, 0x2658, x8) // str w8, [sp, #0x2658]
+    bst1(blkPtr, blkMax, uint64(x13 + 0 + x11 - m.blkBase), x10) // strb w10, [x13, x11]
+    x10 = (ld4(framePtr, 0x25d0)) & 0xffffffff // ldr w10, [sp, #0x25d0]
+    st4(framePtr, 0x26b8, x10) // str w10, [sp, #0x26b8]
+    x10 = (ld4(framePtr, 0x25e8)) & 0xffffffff // ldr w10, [sp, #0x25e8]
+    st4(framePtr, 0x26b0, x10) // str w10, [sp, #0x26b0]
+    x10 = (ld4(framePtr, 0x25c0)) & 0xffffffff // ldr w10, [sp, #0x25c0]
+    st4(framePtr, 0x2688, x10) // str w10, [sp, #0x2688]
+    x10 = (ld4(framePtr, 0x27f0)) & 0xffffffff // ldr w10, [sp, #0x27f0]
+    st4(framePtr, 0x2680, x10) // str w10, [sp, #0x2680]
+    x10 = (ld4(framePtr, 0x2580)) & 0xffffffff // ldr w10, [sp, #0x2580]
+    st4(framePtr, 0x2698, x10) // str w10, [sp, #0x2698]
+    x10 = (ld4(framePtr, 0x2640)) & 0xffffffff // ldr w10, [sp, #0x2640]
+    st4(framePtr, 0x26d8, x10) // str w10, [sp, #0x26d8]
+    x10 = (ld4(framePtr, 0x25a8)) & 0xffffffff // ldr w10, [sp, #0x25a8]
+    st4(framePtr, 0x2670, x10) // str w10, [sp, #0x2670]
+    x10 = (ld4(framePtr, 0x2740)) & 0xffffffff // ldr w10, [sp, #0x2740]
+    st4(framePtr, 0x26c0, x10) // str w10, [sp, #0x26c0]
+    x10 = (ld4(framePtr, 0x27e0)) & 0xffffffff // ldr w10, [sp, #0x27e0]
+    st4(framePtr, 0x26e0, x10) // str w10, [sp, #0x26e0]
+    x10 = (ld4(framePtr, 0x25c8)) & 0xffffffff // ldr w10, [sp, #0x25c8]
+    st4(framePtr, 0x2678, x10) // str w10, [sp, #0x2678]
+    x10 = (ld4(framePtr, 0x25d8)) & 0xffffffff // ldr w10, [sp, #0x25d8]
+    st4(framePtr, 0x26a8, x10) // str w10, [sp, #0x26a8]
+    x10 = (ld4(framePtr, 0x2738)) & 0xffffffff // ldr w10, [sp, #0x2738]
+    st4(framePtr, 0x26d0, x10) // str w10, [sp, #0x26d0]
+    x10 = (ld4(framePtr, 0x25f8)) & 0xffffffff // ldr w10, [sp, #0x25f8]
+    st4(framePtr, 0x2668, x10) // str w10, [sp, #0x2668]
+    x10 = (ld4(framePtr, 0x25b0)) & 0xffffffff // ldr w10, [sp, #0x25b0]
+    st4(framePtr, 0x26c8, x10) // str w10, [sp, #0x26c8]
+    x10 = (ld4(framePtr, 0x2748)) & 0xffffffff // ldr w10, [sp, #0x2748]
+    st4(framePtr, 0x26a0, x10) // str w10, [sp, #0x26a0]
+    x10 = (ld4(framePtr, 0x2648)) & 0xffffffff // ldr w10, [sp, #0x2648]
+    st4(framePtr, 0x2690, x10) // str w10, [sp, #0x2690]
     // control flow: br x9 (trace order is the execution order)
     x13 = 0x1c47d96d // movk w13, #0x1c47, lsl #16
     x8 = ((x12 | 0x8)) // orr w8, w12, #8
@@ -3807,25 +3856,25 @@ func arm64Block(m *arm64Mem) {
     x11 = ((x13 - 0x4)) // sub w11, w13, #4
     x14 = ((x3 | x14)) // orr w14, w3, w14
     x15 = ((x3 | 0x4)) // orr w15, w3, #4
-    x8 = ((x8 ^ x9)) // eor w8, w8, w9
+    x8 = ((x8 ^ x9)) & 0xffffffff // eor w8, w8, w9
     x10 = ((x12 | 0x6)) // orr w10, w12, #6
     x12 = ((x12 | 0xc)) // orr w12, w12, #0xc
     x13 = 0x1c47d961 // sub w13, w13, #0xc
     x2 = 0x1c47d96d // movk w2, #0x1c47, lsl #16
-    st8(m.frame, 0x27b0, x8) // str x8, [sp, #0x27b0]
-    x8 = ((x14 ^ x9)) // eor w8, w14, w9
-    x9 = ((x15 ^ x11)) // eor w9, w15, w11
+    st8(framePtr, 0x27b0, x8) // str x8, [sp, #0x27b0]
+    x8 = ((x14 ^ x9)) & 0xffffffff // eor w8, w14, w9
+    x9 = ((x15 ^ x11)) & 0xffffffff // eor w9, w15, w11
     x0 = 0x1c47d968 // sub w0, w2, #5
-    st8(m.frame, 0x2760, x9) // str x9, [sp, #0x2760]
-    x9 = ((x12 ^ x13)) // eor w9, w12, w13
+    st8(framePtr, 0x2760, x9) // str x9, [sp, #0x2760]
+    x9 = ((x12 ^ x13)) & 0xffffffff // eor w9, w12, w13
     x12 = ((x3 | 0x7)) // orr w12, w3, #7
-    st8(m.frame, 0x27c0, x8) // str x8, [sp, #0x27c0]
+    st8(framePtr, 0x27c0, x8) // str x8, [sp, #0x27c0]
     x8 = (0xd) // mov w8, #0xd
-    x12 = ((x12 ^ x0)) // eor w12, w12, w0
+    x12 = ((x12 ^ x0)) & 0xffffffff // eor w12, w12, w0
     x8 = ((x3 | x8)) // orr w8, w3, w8
     x10 = ((x10 ^ x11)) // eor w10, w10, w11
     x11 = 0x1c47d960 // sub w11, w2, #0xd
-    st8(m.frame, 0x2770, x12) // str x12, [sp, #0x2770]
+    st8(framePtr, 0x2770, x12) // str x12, [sp, #0x2770]
     x12 = ((x3 | 0xf)) // orr w12, w3, #0xf
     x8 = ((x8 ^ x11)) // eor w8, w8, w11
     x11 = ((x12 ^ x11)) // eor w11, w12, w11
@@ -3833,27 +3882,27 @@ func arm64Block(m *arm64Mem) {
     x15 = 0x1c47d96d // movk w15, #0x1c47, lsl #16
     x12 = ((x3 | x12)) // orr w12, w3, w12
     x14 = 0x1c47d964 // sub w14, w15, #9
-    x12 = ((x12 ^ x14)) // eor w12, w12, w14
-    st8(m.frame, 0x2790, x12) // str x12, [sp, #0x2790]
+    x12 = ((x12 ^ x14)) & 0xffffffff // eor w12, w12, w14
+    st8(framePtr, 0x2790, x12) // str x12, [sp, #0x2790]
     x12 = (0x9) // mov w12, #9
     x12 = ((x3 | x12)) // orr w12, w3, w12
-    x12 = ((x12 ^ x14)) // eor w12, w12, w14
-    st8(m.frame, 0x2780, x12) // str x12, [sp, #0x2780]
+    x12 = ((x12 ^ x14)) & 0xffffffff // eor w12, w12, w14
+    st8(framePtr, 0x2780, x12) // str x12, [sp, #0x2780]
     x12 = ((x3 | 0x3)) // orr w12, w3, #3
     x14 = ((x15 - 0x1)) // sub w14, w15, #1
     x15 = ((x3 | 0x1)) // orr w15, w3, #1
     x12 = ((x12 ^ x14)) // eor w12, w12, w14
-    x14 = ((x15 ^ x14)) // eor w14, w15, w14
-    x15 = (ld4(m.frame, 0x2660)) // ldr w15, [sp, #0x2660]
-    st8(m.frame, 0x2758, x14) // str x14, [sp, #0x2758]
+    x14 = ((x15 ^ x14)) & 0xffffffff // eor w14, w15, w14
+    x15 = (ld4(framePtr, 0x2660)) // ldr w15, [sp, #0x2660]
+    st8(framePtr, 0x2758, x14) // str x14, [sp, #0x2758]
     x14 = 0xd50b9000 // movk w14, #0xd50b, lsl #16
     x14 = ((x14 & ((x10) << 1))) // and w14, w14, w10, lsl #1
     x10 = ((x10 + x15)) // add w10, w10, w15
-    x10 = ((x10 - x14)) // sub w10, w10, w14
-    st4(m.frame, 0x27e0, x10) // str w10, [sp, #0x27e0]
-    x10 = (ld4(m.frame, 0x2228)) // ldr w10, [sp, #0x2228]
+    x10 = ((x10 - x14)) & 0xffffffff // sub w10, w10, w14
+    st4(framePtr, 0x27e0, x10) // str w10, [sp, #0x27e0]
+    x10 = (ld4(framePtr, 0x2228)) // ldr w10, [sp, #0x2228]
     x16 = ((x3 | 0xe)) & 0xffffffff // orr w16, w3, #0xe
-    st8(m.frame, 0x27d0, x9) // str x9, [sp, #0x27d0]
+    st8(framePtr, 0x27d0, x9) // str x9, [sp, #0x27d0]
     x9 = ((x16 ^ x13)) // eor w9, w16, w13
     x14 = 0x277d3971 // movk w14, #0x277d, lsl #16
     x10 = ((x3 | x10)) // orr w10, w3, w10
@@ -3864,8 +3913,8 @@ func arm64Block(m *arm64Mem) {
     x15 = 0xcea057a // movk w15, #0xcea, lsl #16
     x12 = ((x15 + x12)) // add w12, w15, w12
     x14 = ((x14 ^ 0xfffffffb)) // eor w14, w14, #0xfffffffb
-    x12 = ((x12 + x14)) // add w12, w12, w14
-    st4(m.frame, 0x2738, x12) // str w12, [sp, #0x2738]
+    x12 = ((x12 + x14)) & 0xffffffff // add w12, w12, w14
+    st4(framePtr, 0x2738, x12) // str w12, [sp, #0x2738]
     x17 = (0x5) // mov w17, #5
     x12 = 0x400001d // add w12, w12, #0xddf
     x17 = ((x3 | x17)) & 0xffffffff // orr w17, w3, w17
@@ -3876,16 +3925,16 @@ func arm64Block(m *arm64Mem) {
     x14 = 0x7843a83 // movk w14, #0x784, lsl #16
     x13 = ((x14 + x13)) // add w13, w14, w13
     x12 = ((x12 ^ 0xfffffffd)) // eor w12, w12, #0xfffffffd
-    x12 = ((x13 + x12)) // add w12, w13, w12
-    st4(m.frame, 0x2648, x12) // str w12, [sp, #0x2648]
+    x12 = ((x13 + x12)) & 0xffffffff // add w12, w13, w12
+    st4(framePtr, 0x2648, x12) // str w12, [sp, #0x2648]
     x12 = 0x743803c0 // movk w12, #0x7438, lsl #16
     x12 = ((x12 & ((x8) << 1))) // and w12, w12, w8, lsl #1
     x13 = 0x3a1c01ec // movk w13, #0x3a1c, lsl #16
     x8 = ((x13 + x8)) // add w8, w13, w8
     x12 = ((x12 ^ 0xffffffe7)) // eor w12, w12, #0xffffffe7
-    x8 = ((x8 + x12)) // add w8, w8, w12
-    st4(m.frame, 0x2640, x8) // str w8, [sp, #0x2640]
-    x8 = (ld4(m.frame, 0x2220)) // ldr w8, [sp, #0x2220]
+    x8 = ((x8 + x12)) & 0xffffffff // add w8, w8, w12
+    st4(framePtr, 0x2640, x8) // str w8, [sp, #0x2640]
+    x8 = (ld4(framePtr, 0x2220)) // ldr w8, [sp, #0x2220]
     x12 = 0x5c0d4ba7 // movk w12, #0x5c0d, lsl #16
     x8 = ((x8 & ((x11) << 1))) // and w8, w8, w11, lsl #1
     x14 = 0x257d397f // movk w14, #0x257d, lsl #16
@@ -3893,15 +3942,15 @@ func arm64Block(m *arm64Mem) {
     x8 = ((x8 ^ 0xffffffe7)) // eor w8, w8, #0xffffffe7
     x9 = ((x14 + x9)) // add w9, w14, w9
     x11 = ((x11 + x8)) & 0xffffffff // add w11, w11, w8
-    x8 = ld8(m.frame, 0x1fc0) // ldr x8, [sp, #0x1fc0]
-    x13 = ld8(m.frame, 0x27a8) // ldr x13, [sp, #0x27a8]
-    x9 = ((x9 + x10)) // add w9, w9, w10
-    st4(m.frame, 0x2580, x9) // str w9, [sp, #0x2580]
-    x9 = ld8(m.frame, 0x2030) // ldr x9, [sp, #0x2030]
-    x8 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x8))) & 0xffffffff // ldrb w8, [x13, x8]
+    x8 = ld8(framePtr, 0x1fc0) // ldr x8, [sp, #0x1fc0]
+    x13 = ld8(framePtr, 0x27a8) // ldr x13, [sp, #0x27a8]
+    x9 = ((x9 + x10)) & 0xffffffff // add w9, w9, w10
+    st4(framePtr, 0x2580, x9) // str w9, [sp, #0x2580]
+    x9 = ld8(framePtr, 0x2030) // ldr x9, [sp, #0x2030]
+    x8 = (ld1(framePtr, x13 - frameBase + 0 + x8)) & 0xffffffff // ldrb w8, [x13, x8]
     x15 = (0x54) & 0xffffffff // mov w15, #0x54
     x0 = (0xb8de) & 0xffffffff // mov w0, #0xb8de
-    x9 = (ld1(m.frame, uint64(x13 - m.frameBase + 0 + x9))) & 0xffffffff // ldrb w9, [x13, x9]
+    x9 = (ld1(framePtr, x13 - frameBase + 0 + x9)) & 0xffffffff // ldrb w9, [x13, x9]
     m.x[0], m.x[1], m.x[2], m.x[3], m.x[4], m.x[5], m.x[6], m.x[7] = x0, x1, x2, x3, x4, x5, x6, x7
     m.x[8], m.x[9], m.x[10], m.x[11], m.x[12], m.x[13], m.x[14], m.x[15] = x8, x9, x10, x11, x12, x13, x14, x15
     m.x[16], m.x[17], m.x[18], m.x[19], m.x[20], m.x[21], m.x[22], m.x[23] = x16, x17, x18, x19, x20, x21, x22, x23
