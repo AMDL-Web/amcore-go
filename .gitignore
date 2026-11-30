@@ -17,3 +17,6 @@ coverage.txt
 coverage.html
 /amhelper-bin
 /cmd/amhelper/amhelper
+
+# arm64 lift harness data (key material, never committed)
+fairplay/data/
