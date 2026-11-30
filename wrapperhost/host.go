@@ -88,18 +88,22 @@ type Endpoint struct {
 
 // Config selects the wrapper the host uses. Mode is "auto", "local", or
 // "remote". Automatic uses the remote address when one is set, otherwise the
-// local amdl-vz artifacts. ArtifactRoots are directories to search for
-// bin/amdl-vz, vz-runtime/Image + vz-runtime/amdl-vz-initramfs.cpio.gz, and
-// bin/Apple Music Sign-In.app; the runtime directory itself may also be
-// passed as a root. SignInAppRoots are additional roots only for the sign-in
-// window app.
+// local native-lite runtime (or macOS amdl-vz fallback). ArtifactRoots are
+// directories to search for native-runtime/native-lite-server or bin/amdl-vz;
+// the runtime directory itself may also be passed as a root. LocalAccount
+// optionally selects which locally stored Apple ID account the single local
+// native-lite-server should serve. SignInWindowCommand optionally supplies the
+// command prefix (e.g. [amhelper, "--signin-window"]) used by ShowSignIn to
+// show a cross-platform native sign-in window.
 type Config struct {
-	DataDir        string
-	ArtifactRoots  []string
-	SignInAppRoots []string
-	Mode           string
-	RemoteURL      string
-	RemoteKey      string
+	DataDir             string
+	ArtifactRoots       []string
+	SignInAppRoots      []string
+	SignInWindowCommand []string
+	Mode                string
+	RemoteURL           string
+	RemoteKey           string
+	LocalAccount        string
 }
 
 // AmhelperServer is the embedded amcore-go/amhelper server the host keeps in
@@ -150,6 +154,10 @@ type Host struct {
 
 	localCmd      *exec.Cmd
 	localStdin    io.WriteCloser
+	localNative   *nativeRun
+	localRegion   string
+	localLogins   map[string]*localNativeLogin
+	localRegMu    sync.Mutex
 	localBackend  string
 	localURL      string
 	localKey      string
@@ -219,8 +227,10 @@ func normalizeConfig(cfg Config) Config {
 		}
 	}
 	cfg.RemoteKey = strings.TrimSpace(cfg.RemoteKey)
+	cfg.LocalAccount = strings.TrimSpace(cfg.LocalAccount)
 	cfg.ArtifactRoots = append([]string(nil), cfg.ArtifactRoots...)
 	cfg.SignInAppRoots = append([]string(nil), cfg.SignInAppRoots...)
+	cfg.SignInWindowCommand = append([]string(nil), cfg.SignInWindowCommand...)
 	return cfg
 }
 
@@ -249,12 +259,24 @@ func (h *Host) Configure(cfg Config) error {
 	dirChanged := cfg.DataDir != h.cfg.DataDir
 	h.cfg = cfg
 	activeMode := h.resolvedModeLocked()
+	stopNative := false
+	if activeMode == "local" && h.localNative != nil {
+		if dirChanged {
+			stopNative = true
+		} else if cfg.LocalAccount != "" &&
+			!strings.EqualFold(cfg.LocalAccount, h.localNative.accountID) &&
+			(h.localNative.accountName == "" || !strings.EqualFold(cfg.LocalAccount, h.localNative.accountName)) {
+			stopNative = true
+		}
+	}
 	var activeURL, activeKey string
 	switch activeMode {
 	case "remote":
 		activeURL, activeKey = cfg.RemoteURL, cfg.RemoteKey
 	case "local":
-		activeURL, activeKey = h.localURL, h.localKey
+		if !stopNative {
+			activeURL, activeKey = h.localURL, h.localKey
+		}
 	}
 	oldSrv := h.amSrv
 	if dirChanged && oldSrv != nil {
@@ -268,6 +290,8 @@ func (h *Host) Configure(cfg Config) error {
 	}
 	if activeMode != "local" {
 		h.stopLocal()
+	} else if stopNative {
+		h.stopLocalServerOnly(false)
 	}
 	// Configuring is passive: host apps ask it often while drawing their
 	// settings. The embedded server starts when playback or an account needs
@@ -401,32 +425,16 @@ func nativeExeNames(base string) []string {
 	return []string{base}
 }
 
-// localNativePathsLocked resolves the native wrapper-manager binary and
-// native-lite runtime directory. Works across macOS, Linux, and Windows.
-func (h *Host) localNativePathsLocked() (managerBin, runtimeDir string) {
-	if envBin := firstEnv("WRAPPERHOST_NATIVE_MANAGER", "AMHELPER_NATIVE_MANAGER"); envBin != "" {
-		managerBin = envBin
-	}
+// localNativePathsLocked resolves the native-lite-server binary and runtime
+// directory directly (without wrapper-manager). Works across macOS, Linux, and
+// Windows.
+func (h *Host) localNativePathsLocked() (serverBin, runtimeDir string) {
 	runtimeDirs := []string{}
 	if envRT := firstEnv("WRAPPERHOST_NATIVE_RUNTIME", "AMHELPER_NATIVE_RUNTIME"); envRT != "" {
 		runtimeDirs = append(runtimeDirs, envRT)
 	}
-	managerNames := nativeExeNames("wrapper-manager")
 	serverNames := nativeExeNames("native-lite-server")
 	for _, root := range h.artifactRootsLocked() {
-		if managerBin == "" {
-			for _, name := range managerNames {
-				for _, cand := range []string{filepath.Join(root, "bin", name), filepath.Join(root, name)} {
-					if isExecutableFile(cand) {
-						managerBin = cand
-						break
-					}
-				}
-				if managerBin != "" {
-					break
-				}
-			}
-		}
 		runtimeDirs = append(runtimeDirs,
 			filepath.Join(root, "native-runtime"),
 			filepath.Join(root, "native-lite"),
@@ -435,19 +443,13 @@ func (h *Host) localNativePathsLocked() (managerBin, runtimeDir string) {
 	}
 	for _, rt := range runtimeDirs {
 		for _, name := range serverNames {
-			if isExecutableFile(filepath.Join(rt, name)) {
-				runtimeDir = rt
-				break
+			cand := filepath.Join(rt, name)
+			if isExecutableFile(cand) {
+				return cand, rt
 			}
 		}
-		if runtimeDir != "" {
-			break
-		}
 	}
-	if managerBin == "" || runtimeDir == "" || !isExecutableFile(managerBin) {
-		return "", ""
-	}
-	return managerBin, runtimeDir
+	return "", ""
 }
 
 // localBackendLocked selects the local backend according to
@@ -456,8 +458,8 @@ func (h *Host) localNativePathsLocked() (managerBin, runtimeDir string) {
 func (h *Host) localBackendLocked() (kind, bin, arg1, arg2 string) {
 	pref := strings.ToLower(strings.TrimSpace(os.Getenv("WRAPPERHOST_LOCAL_BACKEND")))
 	if pref != "vz" {
-		if mgr, rt := h.localNativePathsLocked(); mgr != "" && rt != "" {
-			return "native", mgr, rt, ""
+		if srv, rt := h.localNativePathsLocked(); srv != "" && rt != "" {
+			return "native", srv, rt, ""
 		}
 	}
 	if pref != "native" && localGOOS == "darwin" && localGOARCH == "arm64" {
@@ -467,6 +469,16 @@ func (h *Host) localBackendLocked() (kind, bin, arg1, arg2 string) {
 		}
 	}
 	return "", "", "", ""
+}
+
+func (h *Host) isLocalNative() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.resolvedModeLocked() != "local" {
+		return false
+	}
+	kind, _, _, _ := h.localBackendLocked()
+	return kind == "native"
 }
 
 func (h *Host) localArtifactsPresentLocked() bool {
@@ -589,6 +601,11 @@ func (h *Host) Endpoint(ctx context.Context) (Endpoint, error) {
 			h.mu.Unlock()
 			return ep, nil
 		case "local":
+			kind, _, _, _ := h.localBackendLocked()
+			if kind == "native" {
+				h.mu.Unlock()
+				return h.ensureLocalNativeEndpoint(ctx, "")
+			}
 			if h.localURL != "" && h.localCmd != nil {
 				ep := Endpoint{URL: h.localURL, Key: h.localKey, Mode: mode}
 				h.resetIdleTimerLocked()
@@ -667,36 +684,19 @@ func (h *Host) startLocal(ctx context.Context) error {
 
 	var cmd *exec.Cmd
 	var stdin io.WriteCloser
-	switch kind {
-	case "native":
-		args := []string{
-			"-host", "127.0.0.1",
-			"-port", strconv.Itoa(port),
-			"-launcher", "native",
-			"-native-runtime", arg1,
-			"-data-dir", accountsDir,
-		}
-		cmd = exec.Command(binPath, args...)
-		hideConsoleWindow(cmd)
-		cmd.Env = append(os.Environ(),
-			"API_KEY="+localKey,
-			"WRAPPER_MANAGER_GUEST=1",
-		)
-	default: // "vz"
-		args := []string{
-			"-kernel", arg1,
-			"-initrd", arg2,
-			"-accounts-dir", accountsDir,
-			"-host-port", strconv.Itoa(port),
-			"-guest-port", strconv.Itoa(localGuestPort),
-			"-rosetta",
-		}
-		cmd = exec.Command(binPath, args...)
-		cmd.Env = append(os.Environ(), "AMDL_VZ_API_KEY="+localKey)
-		stdin, err = cmd.StdinPipe()
-		if err != nil {
-			return fmt.Errorf("amdl-vz stdin pipe: %w", err)
-		}
+	args := []string{
+		"-kernel", arg1,
+		"-initrd", arg2,
+		"-accounts-dir", accountsDir,
+		"-host-port", strconv.Itoa(port),
+		"-guest-port", strconv.Itoa(localGuestPort),
+		"-rosetta",
+	}
+	cmd = exec.Command(binPath, args...)
+	cmd.Env = append(os.Environ(), "AMDL_VZ_API_KEY="+localKey)
+	stdin, err = cmd.StdinPipe()
+	if err != nil {
+		return fmt.Errorf("amdl-vz stdin pipe: %w", err)
 	}
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
@@ -780,6 +780,10 @@ func (h *Host) startLocal(ctx context.Context) error {
 	return nil
 }
 
+func (h *Host) localActiveLocked() bool {
+	return h.localNative != nil || h.localCmd != nil
+}
+
 // HoldBusy keeps the local wrapper from its idle shutdown until the returned
 // function is called. It is used by the sign-in page and may be used around
 // playback work that depends on the wrapper.
@@ -798,7 +802,7 @@ func (h *Host) HoldBusy() func() {
 			if h.busyCount < 0 {
 				h.busyCount = 0
 			}
-			if h.busyCount == 0 && h.localCmd != nil {
+			if h.busyCount == 0 && h.localActiveLocked() {
 				h.resetIdleTimerLocked()
 			}
 			h.mu.Unlock()
@@ -807,7 +811,7 @@ func (h *Host) HoldBusy() func() {
 }
 
 func (h *Host) resetIdleTimerLocked() {
-	if h.localCmd == nil || h.busyCount > 0 {
+	if !h.localActiveLocked() || h.busyCount > 0 {
 		return
 	}
 	d := h.idleTimeout
@@ -820,7 +824,7 @@ func (h *Host) resetIdleTimerLocked() {
 	}
 	h.idleTimer = time.AfterFunc(d, func() {
 		h.mu.Lock()
-		busy := h.busyCount > 0 || h.localCmd == nil
+		busy := h.busyCount > 0 || !h.localActiveLocked()
 		backend := h.localBackend
 		h.mu.Unlock()
 		if !busy {
@@ -835,8 +839,14 @@ func (h *Host) resetIdleTimerLocked() {
 func (h *Host) StopLocal() { h.stopLocal() }
 
 func (h *Host) stopLocal() {
+	h.abortAllLocalNativeLogins()
+	h.stopLocalServerOnly(true)
+}
+
+func (h *Host) stopLocalServerOnly(graceful bool) {
 	h.mu.Lock()
 	h.localEpoch++
+	native := h.localNative
 	cmd := h.localCmd
 	stdin := h.localStdin
 	baseURL := h.localURL
@@ -846,6 +856,8 @@ func (h *Host) stopLocal() {
 		h.idleTimer.Stop()
 		h.idleTimer = nil
 	}
+	h.localNative = nil
+	h.localRegion = ""
 	h.localCmd = nil
 	h.localStdin = nil
 	h.localBackend = ""
@@ -854,6 +866,10 @@ func (h *Host) stopLocal() {
 	h.localDone = nil
 	h.mu.Unlock()
 
+	if native != nil {
+		native.end(graceful)
+		<-native.done
+	}
 	if cmd == nil {
 		return
 	}
@@ -958,6 +974,17 @@ func (h *Host) Status(ctx context.Context) (Status, error) {
 
 	if mode == "local" && baseURL == "" {
 		return Status{Mode: "local", Ready: false, Regions: []string{}, Accounts: []Account{}}, nil
+	}
+	if mode == "local" && h.isLocalNative() {
+		region, ok := h.probeNativeStatus(ctx, baseURL)
+		if !ok {
+			return Status{Mode: "local", Ready: false, Regions: []string{}, Accounts: h.listLocalAccounts()}, nil
+		}
+		regions := []string{}
+		if region != "" {
+			regions = []string{region}
+		}
+		return Status{Mode: "local", Ready: true, Regions: regions, Accounts: h.listLocalAccounts()}, nil
 	}
 
 	var env struct {
@@ -1161,11 +1188,15 @@ func (h *Host) probeRemoteOnce(ctx context.Context, baseURL, key string) (Remote
 }
 
 // Accounts lists the wrapper's accounts, starting the local wrapper when it
-// is selected and stopped.
+// is selected and stopped (local native mode reads stored accounts directly
+// from disk without booting a process).
 func (h *Host) Accounts(ctx context.Context) ([]Account, string, error) {
 	mode := h.Mode()
 	if mode == "none" {
 		return []Account{}, "none", nil
+	}
+	if mode == "local" && h.isLocalNative() {
+		return h.listLocalAccounts(), "local", nil
 	}
 	ep, err := h.Endpoint(ctx)
 	if err != nil {
@@ -1249,6 +1280,9 @@ type loginReply struct {
 }
 
 func (h *Host) login(ctx context.Context, username, password, code string) (loginReply, Endpoint, error) {
+	if h.isLocalNative() {
+		return h.localNativeLoginStep(ctx, username, password, code)
+	}
 	ep, err := h.Endpoint(ctx)
 	if err != nil {
 		return loginReply{}, Endpoint{}, err

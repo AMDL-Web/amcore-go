@@ -24,9 +24,12 @@ type signInWindowProcess interface {
 
 type signInWindowLauncher func(ctx context.Context, appPath, loginURL, lang string) (signInWindowProcess, error)
 
+type signInCommandLauncher func(ctx context.Context, command []string, loginURL, lang string) (signInWindowProcess, error)
+
 var (
-	startSignInWindow signInWindowLauncher = launchSignInWindow
-	openSignInURL                          = openSignInURLInBrowser
+	startSignInWindow  signInWindowLauncher  = launchSignInWindow
+	startSignInCommand signInCommandLauncher = launchSignInCommand
+	openSignInURL                            = openSignInURLInBrowser
 )
 
 type execSignInWindow struct {
@@ -42,6 +45,29 @@ func (p *execSignInWindow) Kill() error {
 	}
 	_ = p.cmd.Process.Kill()
 	return nil
+}
+
+func launchSignInCommand(ctx context.Context, command []string, loginURL, lang string) (signInWindowProcess, error) {
+	if len(command) == 0 || strings.TrimSpace(command[0]) == "" {
+		return nil, fmt.Errorf("empty sign-in window command")
+	}
+	args := make([]string, 0, len(command)+4)
+	args = append(args, command[1:]...)
+	args = append(args, loginURL, "--lang", lang)
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("WRAPPERHOST_SIGNIN_APPEARANCE"))) {
+	case "light", "dark":
+		args = append(args, "--appearance", strings.ToLower(strings.TrimSpace(os.Getenv("WRAPPERHOST_SIGNIN_APPEARANCE"))))
+	}
+	cmd := exec.CommandContext(ctx, command[0], args...)
+	suppressConsoleForGUI(cmd)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	p := &execSignInWindow{cmd: cmd, done: make(chan error, 1)}
+	go func() {
+		p.done <- cmd.Wait()
+	}()
+	return p, nil
 }
 
 func launchSignInWindow(ctx context.Context, appPath, loginURL, lang string) (signInWindowProcess, error) {
@@ -164,17 +190,29 @@ func (h *Host) ShowSignIn(ctx context.Context, lang string) (LoginOutcome, error
 	lang = normalizeSignInLanguage(lang)
 	loginURL = signInURLWithLang(loginURL, lang)
 
-	appPath := h.signInAppPath()
-	if appPath == "" {
-		if err := openSignInURL(ctx, loginURL); err != nil {
-			return LoginOutcome{}, fmt.Errorf("open browser sign-in page: %w", err)
-		}
-		return h.WaitLogin(ctx, sessionID, loginSessionTTL)
-	}
+	h.mu.Lock()
+	winCmd := append([]string(nil), h.cfg.SignInWindowCommand...)
+	h.mu.Unlock()
 
-	proc, err := startSignInWindow(ctx, appPath, loginURL, lang)
-	if err != nil {
-		return LoginOutcome{}, fmt.Errorf("start sign-in window: %w", err)
+	var proc signInWindowProcess
+	switch {
+	case len(winCmd) > 0 && strings.TrimSpace(winCmd[0]) != "":
+		proc, err = startSignInCommand(ctx, winCmd, loginURL, lang)
+		if err != nil {
+			return LoginOutcome{}, fmt.Errorf("start sign-in window: %w", err)
+		}
+	default:
+		appPath := h.signInAppPath()
+		if appPath == "" {
+			if err := openSignInURL(ctx, loginURL); err != nil {
+				return LoginOutcome{}, fmt.Errorf("open browser sign-in page: %w", err)
+			}
+			return h.WaitLogin(ctx, sessionID, loginSessionTTL)
+		}
+		proc, err = startSignInWindow(ctx, appPath, loginURL, lang)
+		if err != nil {
+			return LoginOutcome{}, fmt.Errorf("start sign-in window: %w", err)
+		}
 	}
 
 	type waitResult struct {

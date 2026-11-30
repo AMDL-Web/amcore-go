@@ -82,8 +82,10 @@ func (h *Host) loginToken(ctx context.Context, ep Endpoint, instance string) (To
 	for range 12 {
 		selector := instance
 		canonical := ""
+		accountName := ""
 		if acct, err := h.resolveAccount(ctx, ep, instance); err == nil {
 			canonical = acct.ID
+			accountName = acct.Name
 			if canonical != "" {
 				selector = canonical
 			}
@@ -92,6 +94,9 @@ func (h *Host) loginToken(ctx context.Context, ep Endpoint, instance string) (To
 		if err == nil && tok.Token != "" {
 			if tok.Instance == "" {
 				tok.Instance = canonical
+			}
+			if accountName != "" && (tok.Account == "" || tok.Account == canonical) {
+				tok.Account = accountName
 			}
 			return tok, nil
 		}

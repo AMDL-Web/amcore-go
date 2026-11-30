@@ -67,6 +67,9 @@ func TokenRefreshDelay(nextRefreshAt int64, now time.Time) time.Duration {
 // resolveAccount starts the active wrapper if needed, lists its accounts and
 // applies the shared exact selection rules.
 func (h *Host) resolveAccount(ctx context.Context, ep Endpoint, selector string) (Account, error) {
+	if ep.Mode == "local" && h.isLocalNative() {
+		return h.resolveLocalNativeAccount(selector)
+	}
 	var env struct {
 		Code int `json:"code"`
 		Data struct {
@@ -85,6 +88,23 @@ func (h *Host) resolveAccount(ctx context.Context, ep Endpoint, selector string)
 // selector is exact (instance ID or Apple ID); the canonical instance ID is
 // what is asked of the wrapper.
 func (h *Host) Token(ctx context.Context, selector string) (Token, error) {
+	if h.isLocalNative() {
+		acct, err := h.resolveLocalNativeAccount(selector)
+		if err != nil {
+			return Token{}, err
+		}
+		ep, err := h.ensureLocalNativeEndpoint(ctx, acct.ID)
+		if err != nil {
+			return Token{}, err
+		}
+		tok, err := h.fetchTokenFrom(ctx, ep.URL, ep.Key, ep.Mode, acct.ID)
+		if err != nil {
+			return Token{}, err
+		}
+		tok.Account = firstNonEmpty(acct.Name, tok.Account, acct.ID)
+		tok.Instance = acct.ID
+		return tok, nil
+	}
 	ep, err := h.Endpoint(ctx)
 	if err != nil {
 		return Token{}, err

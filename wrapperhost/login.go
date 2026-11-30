@@ -85,6 +85,7 @@ func newLoopbackHTTP(h *Host) (*loopbackHTTP, error) {
 	}
 	prefix := "/" + lb.secret
 	lb.mux.HandleFunc("GET "+prefix+"/login", lb.handleLoginPage)
+	lb.mux.HandleFunc("GET "+prefix+"/login/info", lb.handleLoginInfo)
 	lb.mux.HandleFunc("POST "+prefix+"/login/submit", lb.handleLoginSubmit)
 	lb.srv = &http.Server{
 		Handler:      lb.securityHeaders(lb.mux),
@@ -266,6 +267,22 @@ func (h *loopbackHTTP) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 		"{{SUBMIT_URL}}", "/"+h.secret+"/login/submit",
 	).Replace(loginPageHTML)
 	_, _ = io.WriteString(w, page)
+}
+
+func (h *loopbackHTTP) handleLoginInfo(w http.ResponseWriter, r *http.Request) {
+	sess := h.activeSession(strings.TrimSpace(r.URL.Query().Get("session")))
+	if sess == nil {
+		writeLoopbackJSON(w, http.StatusGone, map[string]any{
+			"status":  "error",
+			"message": "登录会话已过期 / Login session expired",
+		})
+		return
+	}
+	writeLoopbackJSON(w, http.StatusOK, map[string]any{
+		"sessionId": sess.id,
+		"csrf":      sess.csrf,
+		"submitUrl": fmt.Sprintf("http://127.0.0.1:%d/%s/login/submit", h.port, h.secret),
+	})
 }
 
 func (h *loopbackHTTP) handleLoginSubmit(w http.ResponseWriter, r *http.Request) {
