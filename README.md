@@ -43,7 +43,19 @@
 
 | Package | Third-Party Deps | Purpose & Key Capabilities |
 | :--- | :--- | :--- |
-| **`playback`** | `amcore-go` root only | The shared “song + quality → playable stream” resolver consumed by Ringo and the MyGo Music plugin helper. Apps inject their own token providers, storefront, HTTP/API policy, wrapper endpoint and amhelper base, keeping account renewal and security policy outside the core. It is deliberately independent of `player`: resolution returns plain stream data and the app/player glue opens it. |
+| **`playback`** | `amcore-go` root only | The shared “song + quality → playable stream” resolver consumed by Ringo and the MyGo Music plugin helper. Apps inject their own token providers, storefront, HTTP/API policy, wrapper endpoint and amhelper base, keeping account renewal and security policy outside the core. It persists bounded `0600` AAC song/key state, Widevine content keys by KID, audio traits and negative FairPlay answers in its cache directory. It is deliberately independent of `player`: resolution returns plain stream data and the app/player glue opens it. |
+
+### Independent Nested Module (`github.com/AMDL-Web/amcore-go/activity`)
+
+| Package | Third-Party Deps | Purpose & Key Capabilities |
+| :--- | :--- | :--- |
+| **`activity`** | None (stdlib only) | Shared MusicKit play-activity reporter. Apps feed real player positions and the container a song plays from; the reporter owns start/end event ordering, MusicKit end reasons, scrub pairs, duration memory, flush semantics, token providers, on/off policy and one-event-per-request POSTs to Apple's activity service. |
+
+### Independent Nested Module (`github.com/AMDL-Web/amcore-go/wrapperhost`)
+
+| Package | Third-Party Deps | Purpose & Key Capabilities |
+| :--- | :--- | :--- |
+| **`wrapperhost`** | `amcore-go` root only | Shared local/remote wrapper host. Chooses the configured backend, boots local `amdl-vz` only when needed and stops it when idle, keeps embedded `amhelper` synchronized, serves the secret-prefixed loopback sign-in page, exposes native-window and direct Apple Account login APIs, selects wrapper accounts exactly by instance ID or Apple ID (never region), and owns token refresh timing through `AccountToken`. |
 
 ### Independent Nested Module (`github.com/AMDL-Web/amcore-go/player`)
 
@@ -79,7 +91,7 @@ CGO_ENABLED=0 go test -count=1 ./...
 go test -race -count=1 ./...
 ```
 
-Nested `motionvideo` and `player` modules:
+Nested `motionvideo`, `playback`, `activity`, `wrapperhost` and `player` modules:
 
 ```bash
 cd motionvideo
@@ -92,6 +104,8 @@ CGO_ENABLED=0 go vet ./...
 CGO_ENABLED=0 go test -count=1 ./...
 go test -race -count=1 ./...
 ```
+
+Run the same `go vet`/`go test` pair in `playback`, `activity` and `wrapperhost`. The nested modules are normally tested through a consumer `go.work` until their first public tags exist.
 
 Cross-compilation verification (zero CGo required):
 
