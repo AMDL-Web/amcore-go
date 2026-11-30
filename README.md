@@ -39,6 +39,12 @@
 | :--- | :--- | :--- |
 | **`motionvideo`** | `mp4ff`, `purego`, `wazero`, `amcore-go/hls` | UI-agnostic, `CGO_ENABLED=0` Apple Music animated-cover video decoder, HLS fetcher, and disk LRU cache. Exports `Frame{Image *image.RGBA, Duration time.Duration}` and `Decoder{Next, Rewind, Close}`. Uses macOS AVFoundation hardware decoding + Accelerate SIMD `vImagePermuteChannels_ARGB8888` via `purego` (`Play` / `PlayFile`), falling back to embedded `wasm/h264.wasm` (libavcodec compiled to WebAssembly) via `wazero` on `amd64`/`arm64` with optional disk compilation caching (`SetCacheDir`). Reuses `amcore-go/hls` for variant selection (`FetchByBounds`, `FetchByShortSide`, `DownloadByBounds`, `DownloadByShortSide`) and ships an atomic LRU `Cache`. |
 
+### Independent Nested Module (`github.com/AMDL-Web/amcore-go/playback`)
+
+| Package | Third-Party Deps | Purpose & Key Capabilities |
+| :--- | :--- | :--- |
+| **`playback`** | `amcore-go` root only | The shared “song + quality → playable stream” resolver consumed by Ringo and the MyGo Music plugin helper. Apps inject their own token providers, storefront, HTTP/API policy, wrapper endpoint and amhelper base, keeping account renewal and security policy outside the core. It is deliberately independent of `player`: resolution returns plain stream data and the app/player glue opens it. |
+
 ### Independent Nested Module (`github.com/AMDL-Web/amcore-go/player`)
 
 | Package | Third-Party Deps | Purpose & Key Capabilities |
@@ -57,7 +63,7 @@
 - **`ringo` (native desktop Apple Music player)**:
   - Imports `amhelper` directly in-process (`amhelper.Start` + `SetWrapper`) alongside `ampapi` and `lyrics` for FairPlay/Widevine streaming decryption, 1s fMP4 re-fragmentation, track+album Sound Check loudness (`tlou`+`alou`), resumable CDN Range streaming, and blobstore covers/uploads; imports `motionvideo` wrapped in a 5-line `mygo/ui.VideoDecoder` adapter; imports `player` for progressive cached playback, queue-ahead opening, fades, spectrum measurement, starvation detection and system audio output.
 - **`mygo-music-apple-music` (Electron / Node native plugin)**:
-  - Spawns the `cmd/amhelper` binary directly (exact stdin JSON → stdout `{"port","secret"}` handshake and full route compatibility, plus `/widevine/challenge` and `/widevine/keys` so the TypeScript plugin can drop its hand-rolled BigInt Widevine L3 CDM), or embeds root `amcore-go` packages (`ampapi`, `hls`, `lyrics`, `fairplay`, `widevine`, `wrapper`, `mp4`) plus `player` for the helper's playback engine with `CGO_ENABLED=0` across macOS, Linux, and Windows.
+  - Spawns the `cmd/amhelper` binary directly (exact stdin JSON → stdout `{"port","secret"}` handshake and full route compatibility, while `playback` performs Widevine licensing in Go), or embeds `playback` plus `player` for the helper's resolution and playback engine with `CGO_ENABLED=0` across macOS, Linux, and Windows.
 - **`wrapper` / `wrapper-manager` tooling & MCP servers**:
   - Imports `wrapper`, `ampapi`, `hls`, and `lyrics` with minimal transitive dependencies (zero `mp4ff`, zero `wazero`, zero `purego`).
 

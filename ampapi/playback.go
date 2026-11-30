@@ -116,6 +116,53 @@ func (c *Client) WebPlayback(ctx context.Context, mediaUserToken, adamID string)
 	return "", ErrNoWebPlaybackAsset
 }
 
+// UploadAsset requests the unencrypted M4A asset URL of an uploaded library
+// song by its universalLibraryId. Apple answers a presigned blobstore URL,
+// normally valid for a day; matched DRM-protected M4P assets are ignored.
+func (c *Client) UploadAsset(ctx context.Context, mediaUserToken, libraryID string) (string, error) {
+	body, err := json.Marshal(map[string]any{
+		"universalLibraryId": libraryID,
+		"isLibrary":          true,
+		"language":           c.language,
+	})
+	if err != nil {
+		return "", err
+	}
+	var out struct {
+		FailureType     json.RawMessage `json:"failureType"`
+		CustomerMessage string          `json:"customerMessage"`
+		SongList        []struct {
+			Assets []struct {
+				URL      string `json:"URL"`
+				Metadata struct {
+					FileExtension string `json:"fileExtension"`
+				} `json:"metadata"`
+			} `json:"assets"`
+		} `json:"songList"`
+	}
+	if err := c.postPlayback(ctx, c.webPlaybackURL, mediaUserToken, body, &out); err != nil {
+		return "", fmt.Errorf("webPlayback upload: %w", err)
+	}
+	if ft := parseFailureType(out.FailureType); ft != "" {
+		return "", PlaybackError{
+			Endpoint:        "webPlayback",
+			FailureType:     ft,
+			CustomerMessage: strings.TrimSpace(out.CustomerMessage),
+		}
+	}
+	for _, song := range out.SongList {
+		for _, asset := range song.Assets {
+			if asset.Metadata.FileExtension != "m4a" || asset.URL == "" {
+				continue
+			}
+			if u, err := url.Parse(asset.URL); err == nil && u.Scheme == "https" && strings.HasSuffix(u.Hostname(), ".blobstore.apple.com") || strings.HasSuffix(u.Hostname(), "-blobstore.apple.com") {
+				return asset.URL, nil
+			}
+		}
+	}
+	return "", NonRetryableError("Apple Music webPlayback returned no unencrypted upload asset")
+}
+
 // License exchanges a base64 Widevine challenge for a base64 Widevine license
 // for keyURI of song adamID.
 func (c *Client) License(ctx context.Context, mediaUserToken, adamID, challengeB64, keyURI string) (string, error) {

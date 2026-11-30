@@ -37,7 +37,7 @@ type Track struct {
 	BitDepth   int       `json:"bitDepth"`
 	Bandwidth  int       `json:"bandwidth"`
 	BitRate    int       `json:"bitRate,omitempty"`
-	Seconds    float64   `json:"-"`
+	Seconds    float64   `json:"seconds,omitempty"`
 	Loudness   *Loudness `json:"loudness,omitempty"`
 }
 
