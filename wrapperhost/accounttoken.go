@@ -102,6 +102,9 @@ func (h *Host) Token(ctx context.Context, selector string) (Token, error) {
 	if tok.Account == "" {
 		tok.Account = firstNonEmpty(acct.Name, acct.ID)
 	}
+	if tok.Instance == "" {
+		tok.Instance = acct.ID
+	}
 	return tok, nil
 }
 

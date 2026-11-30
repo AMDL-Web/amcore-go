@@ -28,6 +28,7 @@ type LoginOutcome struct {
 	Token    string `json:"token,omitempty"`
 	Region   string `json:"region,omitempty"`
 	Account  string `json:"account,omitempty"`
+	Instance string `json:"instance,omitempty"`
 	Next     int64  `json:"next,omitempty"`
 }
 
@@ -307,22 +308,8 @@ func (h *loopbackHTTP) handleLoginSubmit(w http.ResponseWriter, r *http.Request)
 		})
 		return
 	case 0:
-		var tok Token
-		var lastErr error
 		acct := firstNonEmpty(reply.Data.LoginID, username)
-		for range 12 {
-			tok, lastErr = h.wrapper.fetchTokenFrom(r.Context(), ep.URL, ep.Key, ep.Mode, acct)
-			if lastErr == nil && tok.Token != "" {
-				break
-			}
-			select {
-			case <-r.Context().Done():
-				lastErr = r.Context().Err()
-			case <-time.After(350 * time.Millisecond):
-				continue
-			}
-			break
-		}
+		tok, lastErr := h.wrapper.loginToken(r.Context(), ep, acct)
 		if lastErr != nil || tok.Token == "" {
 			msg := "已登录但获取令牌失败 / Signed in, but fetching token failed"
 			if lastErr != nil {
@@ -339,6 +326,7 @@ func (h *loopbackHTTP) handleLoginSubmit(w http.ResponseWriter, r *http.Request)
 			Token:    tok.Token,
 			Region:   tok.Region,
 			Account:  firstNonEmpty(tok.Account, acct),
+			Instance: tok.Instance,
 			Next:     tok.Next,
 		})
 		writeLoopbackJSON(w, http.StatusOK, map[string]any{

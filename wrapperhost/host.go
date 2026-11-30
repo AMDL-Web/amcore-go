@@ -61,8 +61,12 @@ type Token struct {
 	Token   string `json:"token"`
 	Region  string `json:"region"`
 	Account string `json:"account"`
-	Source  string `json:"source"` // "local" | "remote"
-	Next    int64  `json:"next,omitempty"`
+	// Instance is the wrapper's canonical instance ID for the account, when
+	// the wrapper has IDs. Selectors may instead be Apple IDs; this is the ID
+	// to keep for exact later refreshes.
+	Instance string `json:"instance,omitempty"`
+	Source   string `json:"source"` // "local" | "remote"
+	Next     int64  `json:"next,omitempty"`
 }
 
 // Endpoint is the active wrapper endpoint.
@@ -911,10 +915,11 @@ func (h *Host) fetchTokenFrom(ctx context.Context, baseURL, apiKey, source, acco
 	tok := firstNonEmpty(env.Data.Token, env.Data.MusicToken, env.Data.MediaUserTok)
 	reg := firstNonEmpty(env.Data.Region, env.Data.Storefront, env.Data.StorefrontID)
 	acct := firstNonEmpty(env.Data.Account, env.Data.Instance, env.Data.ID, account)
+	inst := firstNonEmpty(env.Data.Instance, env.Data.ID)
 	if tok == "" {
 		return Token{}, &Error{Code: "signIn", Message: "wrapper returned empty token"}
 	}
-	return Token{Token: tok, Region: reg, Account: acct, Source: source, Next: env.Data.NextRefreshAt}, nil
+	return Token{Token: tok, Region: reg, Account: acct, Instance: inst, Source: source, Next: env.Data.NextRefreshAt}, nil
 }
 
 // Wake ensures the active wrapper is reachable, starting the local wrapper if

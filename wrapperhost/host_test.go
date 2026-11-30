@@ -214,7 +214,7 @@ func TestRemoteLogin2FA(t *testing.T) {
 	if err := <-errCh; err != nil {
 		t.Fatal(err)
 	}
-	if !out.SignedIn || out.Token != "fake-media-user-token" || out.Region != "jp" || out.Next != 123456 {
+	if !out.SignedIn || out.Token != "fake-media-user-token" || out.Region != "jp" || out.Instance != "11111111-1111-1111-1111-111111111111" || out.Next != 123456 {
 		t.Fatalf("unexpected login outcome: %+v", out)
 	}
 
@@ -223,8 +223,13 @@ func TestRemoteLogin2FA(t *testing.T) {
 		t.Fatalf("accounts = %+v %s %v", accts, mode, err)
 	}
 	tok, err := h.Token(context.Background(), accts[0].ID)
-	if err != nil || tok.Token != "fake-media-user-token" || tok.Source != "remote" || tok.Next != 123456 {
+	if err != nil || tok.Token != "fake-media-user-token" || tok.Source != "remote" || tok.Instance != accts[0].ID || tok.Next != 123456 {
 		t.Fatalf("token = %+v %v", tok, err)
+	}
+	// An Apple ID selector resolves to the canonical instance ID before refresh.
+	tok, err = h.Token(context.Background(), "user@example.com")
+	if err != nil || tok.Instance != accts[0].ID {
+		t.Fatalf("token by Apple ID = %+v %v", tok, err)
 	}
 }
 

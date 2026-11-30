@@ -18,7 +18,10 @@ type LoginResult struct {
 	Token     string `json:"token,omitempty"`
 	Region    string `json:"region,omitempty"`
 	Account   string `json:"account,omitempty"`
-	Next      int64  `json:"next,omitempty"`
+	// Instance is the wrapper's canonical instance ID for the signed-in
+	// account, when the wrapper has IDs.
+	Instance string `json:"instance,omitempty"`
+	Next     int64  `json:"next,omitempty"`
 }
 
 // Login starts signing appleID in to the active wrapper. It answers either
@@ -60,6 +63,7 @@ func (h *Host) loginStep(ctx context.Context, appleID, password, code string) (L
 			Token:    tok.Token,
 			Region:   tok.Region,
 			Account:  firstNonEmpty(tok.Account, reply.Data.LoginID, appleID),
+			Instance: tok.Instance,
 			Next:     tok.Next,
 		}, nil
 	default:
@@ -76,8 +80,19 @@ func (h *Host) loginStep(ctx context.Context, appleID, password, code string) (L
 func (h *Host) loginToken(ctx context.Context, ep Endpoint, instance string) (Token, error) {
 	var last error
 	for range 12 {
-		tok, err := h.fetchTokenFrom(ctx, ep.URL, ep.Key, ep.Mode, instance)
+		selector := instance
+		canonical := ""
+		if acct, err := h.resolveAccount(ctx, ep, instance); err == nil {
+			canonical = acct.ID
+			if canonical != "" {
+				selector = canonical
+			}
+		}
+		tok, err := h.fetchTokenFrom(ctx, ep.URL, ep.Key, ep.Mode, selector)
 		if err == nil && tok.Token != "" {
+			if tok.Instance == "" {
+				tok.Instance = canonical
+			}
 			return tok, nil
 		}
 		last = err
