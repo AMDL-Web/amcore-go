@@ -56,6 +56,16 @@ type Status struct {
 	Accounts []Account `json:"accounts"`
 }
 
+// RemoteProbe describes a remote wrapper inspected without modifying the host's
+// active configuration or stopping a running local wrapper.
+type RemoteProbe struct {
+	URL             string    `json:"url"`
+	Ready           bool      `json:"ready"`
+	StatusSupported bool      `json:"statusSupported"`
+	Regions         []string  `json:"regions"`
+	Accounts        []Account `json:"accounts"`
+}
+
 // Token describes a media-user-token fetched from a wrapper.
 type Token struct {
 	Token   string `json:"token"`
@@ -618,9 +628,9 @@ func (h *Host) startLocal(ctx context.Context) error {
 			req, _ := http.NewRequestWithContext(waitCtx, http.MethodGet, baseURL+"/status", nil)
 			req.Header.Set("Authorization", "Bearer "+localKey)
 			if resp, rerr := h.client.Do(req); rerr == nil {
-				_, _ = io.Copy(io.Discard, resp.Body)
+				raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
+				if resp.StatusCode == http.StatusOK && localStatusReady(raw) {
 					ready = true
 				}
 			}
@@ -852,6 +862,112 @@ func (h *Host) Status(ctx context.Context) (Status, error) {
 	return Status{Mode: mode, Ready: env.Data.Ready, Regions: regions, Accounts: accts}, nil
 }
 
+// localStatusReady reports whether a 200 OK /status response from the local
+// wrapper indicates boot is complete. wrapper-manager returns data.ready=false
+// while persisted accounts from instances.json are still starting up; waiting
+// for data.ready=true prevents the first Accounts/Token call after cold boot
+// from racing startup. Responses without a data.ready field (minimal stubs or
+// wrapper-lite) are treated as ready immediately.
+func localStatusReady(body []byte) bool {
+	var env struct {
+		Data *struct {
+			Ready *bool `json:"ready"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(body, &env) != nil || env.Data == nil || env.Data.Ready == nil {
+		return true
+	}
+	return *env.Data.Ready
+}
+
+func accountsFromStatus(instances []Account, regions []string, name string) []Account {
+	if len(instances) > 0 {
+		out := make([]Account, len(instances))
+		copy(out, instances)
+		return out
+	}
+	if len(regions) > 0 {
+		return []Account{{
+			Name:   strings.TrimSpace(name),
+			Region: strings.ToLower(strings.TrimSpace(regions[0])),
+			Ready:  true,
+		}}
+	}
+	return []Account{}
+}
+
+// ProbeRemote connects to remoteURL with optional remoteKey and reports its
+// available accounts without changing the host's active configuration or
+// stopping a running local wrapper.
+func (h *Host) ProbeRemote(ctx context.Context, remoteURL, remoteKey string) (RemoteProbe, error) {
+	baseURL := strings.TrimRight(strings.TrimSpace(remoteURL), "/")
+	if baseURL == "" {
+		return RemoteProbe{}, &Error{Code: "setup", Message: "enter the wrapper address"}
+	}
+	lower := strings.ToLower(baseURL)
+	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+		return RemoteProbe{}, &Error{Code: "setup", Message: "wrapper address must start with http:// or https://"}
+	}
+	parsed, err := url.Parse(baseURL)
+	if err != nil || parsed.Host == "" {
+		return RemoteProbe{}, &Error{Code: "setup", Message: "invalid wrapper address"}
+	}
+	key := strings.TrimSpace(remoteKey)
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	var env struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			Ready     *bool     `json:"ready"`
+			Name      string    `json:"name"`
+			Regions   []string  `json:"regions"`
+			Instances []Account `json:"instances"`
+		} `json:"data"`
+	}
+	code, _, err := h.doWrapperJSON(ctx, http.MethodGet, baseURL, key, "/status", nil, &env)
+	if err != nil {
+		return RemoteProbe{}, &Error{Code: "setup", Message: "can't reach the wrapper; check the wrapper address and key"}
+	}
+	switch {
+	case code == http.StatusUnauthorized || code == http.StatusForbidden:
+		return RemoteProbe{}, &Error{Code: "setup", Message: "wrapper rejected the key"}
+	case code == http.StatusNotFound:
+		// Reachable decrypt-only wrapper without a /status route.
+		return RemoteProbe{
+			URL:             baseURL,
+			Ready:           true,
+			StatusSupported: false,
+			Regions:         []string{},
+			Accounts:        []Account{},
+		}, nil
+	case code >= 400:
+		msg := strings.TrimSpace(env.Msg)
+		if msg == "" {
+			msg = fmt.Sprintf("wrapper returned HTTP %d", code)
+		}
+		return RemoteProbe{}, &Error{Code: "setup", Message: msg}
+	}
+	regions := env.Data.Regions
+	if regions == nil {
+		regions = []string{}
+	}
+	accts := accountsFromStatus(env.Data.Instances, regions, env.Data.Name)
+	ready := true
+	if env.Data.Ready != nil {
+		ready = *env.Data.Ready
+	}
+	return RemoteProbe{
+		URL:             baseURL,
+		Ready:           ready,
+		StatusSupported: true,
+		Regions:         regions,
+		Accounts:        accts,
+	}, nil
+}
+
 // Accounts lists the wrapper's accounts, starting the local wrapper when it
 // is selected and stopped.
 func (h *Host) Accounts(ctx context.Context) ([]Account, string, error) {
@@ -866,17 +982,15 @@ func (h *Host) Accounts(ctx context.Context) ([]Account, string, error) {
 	var env struct {
 		Code int `json:"code"`
 		Data struct {
+			Name      string    `json:"name"`
+			Regions   []string  `json:"regions"`
 			Instances []Account `json:"instances"`
 		} `json:"data"`
 	}
 	if _, _, err := h.doWrapperJSON(ctx, http.MethodGet, ep.URL, ep.Key, "/status", nil, &env); err != nil {
 		return nil, ep.Mode, err
 	}
-	accts := env.Data.Instances
-	if accts == nil {
-		accts = []Account{}
-	}
-	return accts, ep.Mode, nil
+	return accountsFromStatus(env.Data.Instances, env.Data.Regions, env.Data.Name), ep.Mode, nil
 }
 
 func (h *Host) fetchTokenFrom(ctx context.Context, baseURL, apiKey, source, account string) (Token, error) {

@@ -355,6 +355,134 @@ func TestLocalLifecycleAndIdleShutdown(t *testing.T) {
 	t.Fatal("local wrapper did not shut down when idle")
 }
 
+// startLocal must wait until wrapper-manager reports data.ready=true so the
+// first Accounts call after a cold boot doesn't race persisted account startup.
+func TestLocalWrapperWaitsForAccountsReady(t *testing.T) {
+	t.Setenv("WRAPPERHOST_FAKE_VZ", "1")
+	t.Setenv("WRAPPERHOST_FAKE_VZ_WARMUP", "3")
+	root := t.TempDir()
+	binDir := filepath.Join(root, "bin")
+	vzDir := filepath.Join(root, "vz-runtime")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(vzDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "amdl-vz"), data, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vzDir, "Image"), []byte("kernel"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(vzDir, "amdl-vz-initramfs.cpio.gz"), []byte("initrd"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	h, _ := newTestHost(t, Options{ReadyTimeout: 5 * time.Second, IdleTimeout: time.Minute})
+	if err := h.Configure(Config{DataDir: t.TempDir(), ArtifactRoots: []string{root}, Mode: "local"}); err != nil {
+		t.Fatal(err)
+	}
+	accts, mode, err := h.Accounts(context.Background())
+	if err != nil {
+		t.Fatalf("Accounts after cold boot: %v", err)
+	}
+	if mode != "local" {
+		t.Fatalf("mode = %q, want local", mode)
+	}
+	acct, err := SelectAccount(accts, "8b53e7b4-c296-5726-bbf5-fb02433aba86")
+	if err != nil {
+		t.Fatalf("SelectAccount immediately after cold boot failed: %v (accounts=%+v)", err, accts)
+	}
+	if !acct.Ready || acct.Region != "cn" {
+		t.Fatalf("unexpected account: %+v", acct)
+	}
+}
+
+// ProbeRemote inspects a remote wrapper without altering the host's configured
+// mode or stopping an active local wrapper.
+func TestProbeRemote(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		response func(w http.ResponseWriter, r *http.Request)
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		fn := response
+		mu.Unlock()
+		fn(w, r)
+	}))
+	defer srv.Close()
+
+	h, _ := newTestHost(t, Options{})
+	if err := h.Configure(Config{Mode: "none"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Multi-account wrapper-manager
+	mu.Lock()
+	response = func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret" {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"data":{"ready":true,"regions":["cn","jp"],"instances":[{"id":"id-1","name":"a@example.com","region":"cn","ready":true},{"id":"id-2","name":"b@example.com","region":"jp","ready":false}]}}`)
+	}
+	mu.Unlock()
+
+	if _, err := h.ProbeRemote(context.Background(), srv.URL, "wrong"); err == nil {
+		t.Fatal("expected 401 error for wrong key")
+	}
+	probe, err := h.ProbeRemote(context.Background(), srv.URL, "secret")
+	if err != nil {
+		t.Fatalf("ProbeRemote multi: %v", err)
+	}
+	if len(probe.Accounts) != 2 || !probe.Accounts[0].Ready || probe.Accounts[1].Ready {
+		t.Fatalf("unexpected accounts: %+v", probe.Accounts)
+	}
+	if h.Mode() != "none" {
+		t.Fatalf("ProbeRemote mutated host mode to %q", h.Mode())
+	}
+
+	// 2. Single-account wrapper-lite (regions + name, no instances)
+	mu.Lock()
+	response = func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{"code":0,"data":{"regions":["us"],"name":"lite@example.com"}}`)
+	}
+	mu.Unlock()
+	probe, err = h.ProbeRemote(context.Background(), srv.URL, "")
+	if err != nil {
+		t.Fatalf("ProbeRemote lite: %v", err)
+	}
+	if len(probe.Accounts) != 1 || probe.Accounts[0].Name != "lite@example.com" || probe.Accounts[0].Region != "us" || !probe.Accounts[0].Ready {
+		t.Fatalf("unexpected lite probe: %+v", probe)
+	}
+
+	// 3. Decrypt-only wrapper (404 on /status)
+	mu.Lock()
+	response = func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}
+	mu.Unlock()
+	probe, err = h.ProbeRemote(context.Background(), srv.URL, "")
+	if err != nil {
+		t.Fatalf("ProbeRemote 404: %v", err)
+	}
+	if probe.StatusSupported || len(probe.Accounts) != 0 {
+		t.Fatalf("unexpected 404 probe: %+v", probe)
+	}
+}
+
 func TestMain(m *testing.M) {
 	if os.Getenv("WRAPPERHOST_FAKE_VZ") == "1" {
 		runFakeVZ()
@@ -373,6 +501,18 @@ func runFakeVZ() {
 	if port == "" {
 		os.Exit(2)
 	}
+	warmup := 0
+	if raw := os.Getenv("WRAPPERHOST_FAKE_VZ_WARMUP"); raw != "" {
+		for _, ch := range raw {
+			if ch >= '0' && ch <= '9' {
+				warmup = warmup*10 + int(ch-'0')
+			}
+		}
+	}
+	var (
+		mu    sync.Mutex
+		polls int
+	)
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /status", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer "+os.Getenv("AMDL_VZ_API_KEY") {
@@ -380,6 +520,18 @@ func runFakeVZ() {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		polls++
+		cur := polls
+		mu.Unlock()
+		if warmup > 0 && cur <= warmup {
+			_, _ = io.WriteString(w, `{"code":0,"msg":"SUCCESS","data":{"ready":false,"regions":[],"instances":[{"id":"8b53e7b4-c296-5726-bbf5-fb02433aba86","name":"user@icloud.com","region":"cn","ready":false}]}}`)
+			return
+		}
+		if warmup > 0 {
+			_, _ = io.WriteString(w, `{"code":0,"msg":"SUCCESS","data":{"ready":true,"regions":["cn"],"instances":[{"id":"8b53e7b4-c296-5726-bbf5-fb02433aba86","name":"user@icloud.com","region":"cn","ready":true}]}}`)
+			return
+		}
 		_, _ = io.WriteString(w, `{"code":0,"msg":"SUCCESS","data":{"ready":true,"regions":[],"instances":[]}}`)
 	})
 	mux.HandleFunc("POST /shutdown", func(w http.ResponseWriter, r *http.Request) {

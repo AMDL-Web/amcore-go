@@ -70,13 +70,15 @@ func (h *Host) resolveAccount(ctx context.Context, ep Endpoint, selector string)
 	var env struct {
 		Code int `json:"code"`
 		Data struct {
+			Name      string    `json:"name"`
+			Regions   []string  `json:"regions"`
 			Instances []Account `json:"instances"`
 		} `json:"data"`
 	}
 	if _, _, err := h.doWrapperJSON(ctx, "GET", ep.URL, ep.Key, "/status", nil, &env); err != nil {
 		return Account{}, err
 	}
-	return SelectAccount(env.Data.Instances, selector)
+	return SelectAccount(accountsFromStatus(env.Data.Instances, env.Data.Regions, env.Data.Name), selector)
 }
 
 // Token fetches one account's media-user-token from the active wrapper. The
