@@ -410,6 +410,44 @@ func TestEnginePauseFadesOutAndResumeFadesIn(t *testing.T) {
 	if !h.Player.Playing() {
 		t.Fatal("didn't play again")
 	}
+	if want := 0.8 * 0.8; math.Abs(h.Player.Volume()-want) > 1e-9 {
+		t.Fatalf("resumed player volume = %v, want target gain %v (fade runs in audio sample time)", h.Player.Volume(), want)
+	}
+}
+
+// Resuming after an at-once pause attaches target gain immediately so the
+// fade-in runs in audio sample time instead of racing device reopen/prefill.
+func TestEngineResumeAtOnceUsesSampleFadeIn(t *testing.T) {
+	srv, _, _ := m4aServer(t)
+	wasPauseAtOnce := pauseAtOnce
+	pauseAtOnce = func(out *audio.Player) bool { out.Pause(); return true }
+	defer func() { pauseAtOnce = wasPauseAtOnce }()
+	defer audio.SetVolume(audio.Volume())
+	audio.SetVolume(0)
+
+	e := NewEngine(Events{}, WithFades())
+	defer e.Close()
+	e.SetVolume(0.8)
+	h, err := e.OpenTrack(context.Background(), TrackRequest{TrackID: "song", URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Activate(h, ActivationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	e.Pause()
+	if !e.fade.Silent() {
+		t.Fatal("not silent after PauseAtOnce")
+	}
+	if _, err := e.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	if !h.Player.Playing() {
+		t.Fatal("didn't play again")
+	}
+	if want := 0.8 * 0.8; math.Abs(h.Player.Volume()-want) > 1e-9 {
+		t.Fatalf("resumed player volume = %v, want target gain %v", h.Player.Volume(), want)
+	}
 }
 
 // A seek while playing lands through the engine's pause-and-play jump, while

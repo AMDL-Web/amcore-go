@@ -673,7 +673,7 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 	e.playing = !req.Paused
 	if e.fades {
 		level := 1.0
-		if req.Position > 0 {
+		if req.Position > 0 && req.Paused {
 			level = 0
 		}
 		e.fade.Attach(h.Player, level)
@@ -693,9 +693,10 @@ func (e *Engine) Activate(h *TrackHandle, req ActivationRequest) (Activation, er
 		h.Player.Seek(req.Position)
 	}
 	if !req.Paused {
-		h.Player.Play()
-		if e.fades {
-			e.fade.Fade(1, FadeIn, nil)
+		if e.fades && req.Position > 0 {
+			h.Player.PlayFadeIn(FadeIn)
+		} else {
+			h.Player.Play()
 		}
 	}
 	out.Duration = durationOf(h)
@@ -854,13 +855,23 @@ func (e *Engine) Resume() (TrackState, error) {
 	if out.Duration > 0 && cur.Player.Position() >= out.Duration-time.Second {
 		cur.Player.Seek(0)
 	}
-	cur.Player.Play()
 	if e.fades {
 		in := FadeIn
 		if atOnce {
 			in = FadeInAtOnce
 		}
-		e.fade.Fade(1, in, nil)
+		if !cur.Player.Playing() {
+			if e.fade.Silent() {
+				e.fade.Attach(cur.Player, 1)
+				cur.Player.PlayFadeIn(in)
+			} else {
+				cur.Player.Play()
+			}
+		} else {
+			e.fade.Fade(1, in, nil)
+		}
+	} else {
+		cur.Player.Play()
 	}
 	out.Position = cur.Player.Position()
 	out.Playing = true

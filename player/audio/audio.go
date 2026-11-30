@@ -299,7 +299,14 @@ func newPlayer(src source, rate, ch int, length int64) *Player {
 }
 
 // Play plays from where the player is, or from the start if it ended.
-func (p *Player) Play() {
+func (p *Player) Play() { p.play(0) }
+
+// PlayFadeIn plays from where the player is, or from the start if it ended,
+// fading its volume in from silence over d of audio rather than wall-clock
+// time, so output open or prefill bursts cannot distort the ramp.
+func (p *Player) PlayFadeIn(d time.Duration) { p.play(max(d, 0)) }
+
+func (p *Player) play(fadeIn time.Duration) {
 	mu.Lock()
 	defer mu.Unlock()
 	v := p.v
@@ -311,12 +318,22 @@ func (p *Player) Play() {
 		v.reset(0)
 	}
 	v.playing = true
+	if fadeIn > 0 {
+		v.snap = false
+		v.fadeIn = true
+		v.fadeInDur = fadeIn
+		v.fadePos, v.fadeFrames = 0, 0
+	} else {
+		v.fadeInDur = 0
+	}
 	if !v.active {
-		// A sound starting at its start starts at once; one resuming in
-		// the middle fades in, as one pausing fades out, without a click.
-		// One still fading out ramps back from where it is.
-		v.snap = v.idx+3 <= 0
-		v.fadeIn = !v.snap
+		if fadeIn <= 0 {
+			// A sound starting at its start starts at once; one resuming in
+			// the middle fades in, as one pausing fades out, without a click.
+			// One still fading out ramps back from where it is.
+			v.snap = v.idx+3 <= 0
+			v.fadeIn = !v.snap
+		}
 		v.active = true
 		voices = append(voices, v)
 	}
@@ -330,6 +347,7 @@ func (p *Player) Pause() {
 	mu.Lock()
 	defer mu.Unlock()
 	p.v.playing = false
+	p.v.fadeInDur = 0
 }
 
 // PauseAtOnce pauses the player where it is heard, within a few tens of
@@ -347,6 +365,7 @@ func (p *Player) PauseAtOnce() bool {
 		return false
 	}
 	v.playing = false
+	v.fadeInDur = 0
 	flushAsked = true
 	select {
 	case wake <- struct{}{}:
@@ -364,6 +383,8 @@ func (p *Player) Stop() {
 		return
 	}
 	v.playing = false
+	v.fadeInDur = 0
+	v.fadePos, v.fadeFrames = 0, 0
 	v.src.seek(0)
 	v.reset(0)
 }
@@ -566,6 +587,7 @@ func (p *Player) Close() {
 	mu.Lock()
 	defer mu.Unlock()
 	p.v.playing = false
+	p.v.fadeInDur = 0
 	p.v.close()
 }
 

@@ -3,6 +3,7 @@ package audio
 import (
 	"math"
 	"slices"
+	"time"
 )
 
 // voices are the voices playing, or fading out, under mu.
@@ -63,11 +64,13 @@ func rewindHeard(faded int64) {
 		}
 		if v.playing && !v.closed {
 			v.snap, v.fadeIn = false, true
+			v.fadePos, v.fadeFrames = 0, 0
 			voices[n] = v
 			n++
 			continue
 		}
 		v.gain, v.target, v.rampLeft = [4]float32{}, [4]float32{}, 0
+		v.fadeInDur, v.fadePos, v.fadeFrames = 0, 0, 0
 		v.active = false
 		if v.orphan {
 			v.close()
@@ -165,6 +168,13 @@ type voice struct {
 	// output's (ll, rl, lr, rr), ramping to target.
 	gain, target, step [4]float32
 	rampLeft           int
+
+	// Sample-time cosine fade-in requested by PlayFadeIn: fadeInDur is
+	// converted to fadeFrames at the active output sampleRate when mixing
+	// starts, so open/prefill delays cannot freeze or skip the ramp.
+	fadeInDur  time.Duration
+	fadePos    int
+	fadeFrames int
 
 	// Where the voice was in its source as the output mixed its frames,
 	// oldest first, for Position to say where it is heard.
@@ -376,11 +386,20 @@ func (v *voice) gains(master float64) [4]float32 {
 func (v *voice) retarget(t [4]float32) {
 	switch {
 	case v.snap:
-		v.snap, v.fadeIn = false, false
+		v.snap, v.fadeIn, v.fadeInDur = false, false, 0
+		v.fadePos, v.fadeFrames = 0, 0
 		v.gain, v.target, v.rampLeft = t, t, 0
 		return
 	case v.fadeIn:
 		v.fadeIn = false
+		if d := v.fadeInDur; d > 0 {
+			v.fadeInDur = 0
+			v.fadePos = 0
+			v.fadeFrames = max(int(math.Round(d.Seconds()*float64(sampleRate))), rampFrames)
+			v.gain, v.target, v.rampLeft = t, t, 0
+			return
+		}
+		v.fadePos, v.fadeFrames = 0, 0
 		v.gain = [4]float32{}
 	case t == v.target:
 		return
@@ -436,11 +455,23 @@ func (v *voice) play(out []float32, master float64) (int, bool) {
 			}
 		} else if !v.playing {
 			// Faded out.
+			v.fadePos, v.fadeFrames = 0, 0
 			return i / 2, false
 		}
 		l, r := v.sample()
-		out[i] += l*v.gain[0] + r*v.gain[2]
-		out[i+1] += l*v.gain[1] + r*v.gain[3]
+		sl := l*v.gain[0] + r*v.gain[2]
+		sr := l*v.gain[1] + r*v.gain[3]
+		if v.fadeFrames > 0 {
+			f := float32(0.5 - 0.5*math.Cos(math.Pi*float64(v.fadePos)/float64(v.fadeFrames)))
+			sl *= f
+			sr *= f
+			v.fadePos++
+			if v.fadePos >= v.fadeFrames {
+				v.fadePos, v.fadeFrames = 0, 0
+			}
+		}
+		out[i] += sl
+		out[i+1] += sr
 		v.phase += step
 	}
 	return len(out) / 2, true

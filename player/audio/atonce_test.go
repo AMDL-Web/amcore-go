@@ -283,3 +283,95 @@ func TestPauseAtOnceEndsWithWhatWasMixed(t *testing.T) {
 		}
 	}
 }
+
+// PlayFadeIn ramps volume from silence over audio sample time rather than
+// wall-clock time, so a delayed device reopen after an idle close still fades
+// smoothly from the first resumed frame instead of freezing mid-ramp across a
+// prefill burst.
+func TestPlayFadeInSampleTime(t *testing.T) {
+	setup(t)
+	ones := make([]float32, defaultRate)
+	for i := range ones {
+		ones[i] = 1
+	}
+	p := NewSound(defaultRate, 1, ones).NewPlayer()
+	defer p.Close()
+	p.PlayFadeIn(60 * time.Millisecond)
+
+	fadeFrames := int(math.Round(0.06 * float64(defaultRate))) // 2880 at 48 kHz
+	out := make([]float32, (fadeFrames+512)*channels)
+	mix(out)
+
+	if got := out[0]; got != 0 {
+		t.Fatalf("frame 0 = %v, want 0", got)
+	}
+	mid := fadeFrames / 2
+	if got := out[mid*channels]; math.Abs(float64(got)-0.5) > 0.01 {
+		t.Fatalf("midpoint frame %d = %v, want ~0.5", mid, got)
+	}
+	if got := out[fadeFrames*channels]; math.Abs(float64(got)-1.0) > 1e-5 {
+		t.Fatalf("frame %d after fade = %v, want 1", fadeFrames, got)
+	}
+	for i := 1; i <= fadeFrames; i++ {
+		if out[i*channels] < out[(i-1)*channels]-1e-6 {
+			t.Fatalf("non-monotonic fade at frame %d: %v < %v", i, out[i*channels], out[(i-1)*channels])
+		}
+	}
+}
+
+func TestPlayFadeInAfterIdleCloseAndDelayedOpen(t *testing.T) {
+	restoreDevice = func() {}
+	defer func() { restoreDevice = restoreDeviceRate }()
+	parkFor = func(time.Duration) <-chan time.Time {
+		c := make(chan time.Time, 1)
+		c <- time.Time{}
+		return c
+	}
+	defer func() { parkFor = func(d time.Duration) <-chan time.Time { return time.After(d) } }()
+
+	var opens atomic.Int32
+	devs := make(chan *haltingDevice, 2)
+	outputTo(t, func(int) device {
+		if opens.Add(1) > 1 {
+			time.Sleep(30 * time.Millisecond)
+		}
+		d := newHaltingDevice()
+		devs <- d
+		return d
+	})
+
+	ones := make([]float32, defaultRate*2)
+	for i := range ones {
+		ones[i] = 1
+	}
+	p := NewSound(defaultRate, 1, ones).NewPlayer()
+	p.Play()
+	defer p.Close()
+
+	first := waitFor(t, "the output to open", devs)
+	first.waitWrites(t, 4)
+	if !p.PauseAtOnce() {
+		t.Fatal("PauseAtOnce: the device can't")
+	}
+	waitFor(t, "the device to close", first.closed)
+
+	p.PlayFadeIn(60 * time.Millisecond)
+	second := waitFor(t, "the output to open again", devs)
+	second.waitWrites(t, 8) // 80 ms of 10 ms chunks
+	chunks := second.all()
+	// First sample must start at silence (0), not at a mid-fade plateau.
+	if got := chunks[0][0]; got != 0 {
+		t.Fatalf("first resumed sample = %v, want 0", got)
+	}
+	// Around 30 ms (start of chunk 3), cosine fade-in is at ~0.5.
+	if got := chunks[3][0]; math.Abs(float64(got)-0.5) > 0.02 {
+		t.Fatalf("sample at 30ms = %v, want ~0.5", got)
+	}
+	// After 60 ms (chunk 6 and 7), volume is at full 1.0 with no later jump.
+	if got := chunks[6][0]; math.Abs(float64(got)-1.0) > 1e-5 {
+		t.Fatalf("sample at 60ms = %v, want 1", got)
+	}
+	if got := chunks[7][0]; math.Abs(float64(got)-1.0) > 1e-5 {
+		t.Fatalf("sample at 70ms = %v, want 1", got)
+	}
+}
