@@ -263,6 +263,8 @@ func (h *Host) Configure(cfg Config) error {
 
 func (h *Host) resolvedModeLocked() string {
 	switch h.cfg.Mode {
+	case "none":
+		return "none"
 	case "remote":
 		if h.cfg.RemoteURL != "" {
 			return "remote"
@@ -873,24 +875,11 @@ func (h *Host) Accounts(ctx context.Context) ([]Account, string, error) {
 	return accts, ep.Mode, nil
 }
 
-// Token fetches one account's media-user-token from the active wrapper.
-func (h *Host) Token(ctx context.Context, account string) (Token, error) {
-	ep, err := h.Endpoint(ctx)
-	if err != nil {
-		return Token{}, err
-	}
-	return h.fetchTokenFrom(ctx, ep.URL, ep.Key, ep.Mode, account)
-}
-
 func (h *Host) fetchTokenFrom(ctx context.Context, baseURL, apiKey, source, account string) (Token, error) {
 	q := ""
 	account = strings.TrimSpace(account)
 	if account != "" {
-		if len(account) == 2 {
-			q = "?region=" + url.QueryEscape(account)
-		} else {
-			q = "?instance=" + url.QueryEscape(account)
-		}
+		q = "?instance=" + url.QueryEscape(account)
 	}
 	var env struct {
 		Code int    `json:"code"`
