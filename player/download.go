@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"sync"
+	"time"
 )
 
 // DefaultUserAgent is the agent downloads use where the caller doesn't give
@@ -255,6 +256,35 @@ func (d *Download) waitFor(n int64) int64 {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	for d.n < n && !d.done {
+		d.cond.Wait()
+	}
+	return d.n
+}
+
+// waitForUntil waits until n bytes are in, the download ends, or maxWait
+// elapses, and returns how many bytes are in. A non-positive maxWait waits
+// without a deadline.
+func (d *Download) waitForUntil(n int64, maxWait time.Duration) int64 {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.n >= n || d.done {
+		return d.n
+	}
+	if maxWait <= 0 {
+		for d.n < n && !d.done {
+			d.cond.Wait()
+		}
+		return d.n
+	}
+	timedOut := false
+	timer := time.AfterFunc(maxWait, func() {
+		d.mu.Lock()
+		timedOut = true
+		d.cond.Broadcast()
+		d.mu.Unlock()
+	})
+	defer timer.Stop()
+	for d.n < n && !d.done && !timedOut {
 		d.cond.Wait()
 	}
 	return d.n

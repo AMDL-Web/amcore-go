@@ -596,7 +596,9 @@ func (e *Engine) OpenTrack(ctx context.Context, req TrackRequest) (*TrackHandle,
 		dl.Close()
 		return nil, err
 	}
+	dec.setRebufferBitRate(st.BitRate)
 	stream := Watch(dec, nil, nil)
+	dec.setStarved(stream.Starved)
 	p := audio.NewPlayer(stream)
 	format := req.Format
 	if format.SampleRate == 0 {

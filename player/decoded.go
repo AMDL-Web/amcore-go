@@ -5,12 +5,24 @@ import (
 	"io"
 	"math"
 	"sync"
+	"time"
 
 	_ "github.com/egoist/mygo/audio/aac" // AAC in MP4
 	"github.com/egoist/mygo/audio/mp4"
 
 	"github.com/AMDL-Web/amcore-go/player/audio"
 	_ "github.com/AMDL-Web/amcore-go/player/heaac" // HE-AAC in MP4
+)
+
+// Rebuffer hysteresis after starvation: once a read stalls for at least
+// StarvedAfter while a download is still running, wait for rebufferDuration of
+// compressed audio ahead of the read point (clamped to [rebufferMinBytes,
+// rebufferMaxBytes], bounded by rebufferMaxWait) before resuming decode.
+var (
+	rebufferDuration = 4 * time.Second
+	rebufferMinBytes = int64(128 << 10)
+	rebufferMaxBytes = int64(4 << 20)
+	rebufferMaxWait  = 6 * time.Second
 )
 
 // Stream is a decoded downloadable stream. Source returns the download decoded
@@ -26,12 +38,56 @@ type Stream interface {
 // says it is as big as can be, so that nothing waits for all of it to come in
 // just to know.
 type downloadFile struct {
-	dl  *Download
-	pos int64
+	dl          *Download
+	pos         int64
+	rebufferBPS int64 // fallback bytes/sec once opened; 0 disables rebuffer during init
+	now         func() time.Time
+	isStarved   func() bool
+	observedBPS func(readOff int64) int64
+}
+
+func (f *downloadFile) rebufferAhead(readOff int64) int64 {
+	if f.rebufferBPS <= 0 || rebufferDuration <= 0 {
+		return 0
+	}
+	bps := f.rebufferBPS
+	if f.observedBPS != nil {
+		if obs := f.observedBPS(readOff); obs > 0 {
+			bps = obs
+		}
+	}
+	ahead := int64(float64(bps) * rebufferDuration.Seconds())
+	return min(max(ahead, rebufferMinBytes), rebufferMaxBytes)
+}
+
+func (f *downloadFile) waitNeed(need int64) {
+	f.dl.mu.Lock()
+	ready := f.dl.n >= need || f.dl.done
+	f.dl.mu.Unlock()
+	if ready {
+		return
+	}
+
+	now := f.now
+	if now == nil {
+		now = time.Now
+	}
+	start := now()
+	f.dl.waitFor(need)
+
+	ahead := f.rebufferAhead(need)
+	if ahead <= 0 {
+		return
+	}
+	starvedNow := now().Sub(start) >= StarvedAfter || (f.isStarved != nil && f.isStarved())
+	if !starvedNow {
+		return
+	}
+	f.dl.waitForUntil(need+ahead, rebufferMaxWait)
 }
 
 func (f *downloadFile) ReadAt(b []byte, off int64) (int, error) {
-	f.dl.waitFor(off + int64(len(b)))
+	f.waitNeed(off + int64(len(b)))
 	f.dl.mu.Lock()
 	defer f.dl.mu.Unlock()
 	n, err := f.dl.readAt(b, off)
@@ -45,6 +101,9 @@ func (f *downloadFile) ReadAt(b []byte, off int64) (int, error) {
 }
 
 func (f *downloadFile) Read(b []byte) (int, error) {
+	if len(b) > 0 {
+		f.waitNeed(f.pos + 1)
+	}
 	r := downloadReader{d: f.dl, pos: f.pos}
 	n, err := r.Read(b)
 	f.pos = r.pos
@@ -79,6 +138,7 @@ func (f *downloadFile) Seek(off int64, whence int) (int64, error) {
 type DecodedStream struct {
 	audio.Decoder
 	dl   *Download
+	file *downloadFile
 	pos  int64 // the frame Read returns next
 	ch   int
 	spec *Spectrum
@@ -86,10 +146,22 @@ type DecodedStream struct {
 	once sync.Once
 }
 
+func defaultRebufferBPS(sampleRate int) int64 {
+	switch {
+	case sampleRate >= 176400:
+		return 768 << 10 // ~6 Mbps (192/24 ALAC)
+	case sampleRate >= 88200:
+		return 384 << 10 // ~3 Mbps (96/24 ALAC)
+	default:
+		return 128 << 10 // ~1 Mbps (44.1/48 ALAC)
+	}
+}
+
 // openDecoded opens dl with open, one of MyGo's decoders, which must decode to
 // mono or stereo. Its spectrum is measured only where measure asks for it.
 func openDecoded(dl *Download, open func(io.ReadSeeker) (audio.Decoder, error), measure bool) (*DecodedStream, error) {
-	d, err := open(&downloadFile{dl: dl})
+	f := &downloadFile{dl: dl}
+	d, err := open(f)
 	if err != nil {
 		return nil, err
 	}
@@ -100,7 +172,28 @@ func openDecoded(dl *Download, open func(io.ReadSeeker) (audio.Decoder, error), 
 	if measure {
 		spec = newSpectrum(d.SampleRate())
 	}
-	return &DecodedStream{Decoder: d, dl: dl, ch: d.Channels(), spec: spec, drop: dl.Close}, nil
+	s := &DecodedStream{Decoder: d, dl: dl, file: f, ch: d.Channels(), spec: spec, drop: dl.Close}
+	f.rebufferBPS = defaultRebufferBPS(d.SampleRate())
+	f.observedBPS = func(readOff int64) int64 {
+		rate := d.SampleRate()
+		if rate <= 0 || readOff <= 0 || s.pos < int64(rate*2) {
+			return 0
+		}
+		return int64(float64(readOff) / (float64(s.pos) / float64(rate)))
+	}
+	return s, nil
+}
+
+func (s *DecodedStream) setRebufferBitRate(bitRate int) {
+	if s.file != nil && bitRate > 0 {
+		s.file.rebufferBPS = int64(bitRate / 8)
+	}
+}
+
+func (s *DecodedStream) setStarved(fn func() bool) {
+	if s.file != nil {
+		s.file.isStarved = fn
+	}
 }
 
 // openMP4Stream opens an .m4a as OpenMP4Stream does, measuring its spectrum
