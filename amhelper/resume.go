@@ -18,13 +18,15 @@ var resumeWaits = []time.Duration{0, 500 * time.Millisecond, time.Second, 2 * ti
 
 // resumingBody wraps an HTTP media response body and transparently reconnects
 // with HTTP Range + If-Range (ETag) when a connection breaks mid-stream.
+// When end >= 0, reads stop cleanly at inclusive byte offset end.
 type resumingBody struct {
 	ctx    context.Context
 	client *http.Client
 	url    string
 	id     string
 	etag   string
-	size   int64 // -1 when Content-Length is unknown
+	size   int64 // expected exclusive end offset, or -1 when unknown
+	end    int64 // inclusive Range end when bounded, or -1 for open-ended
 	body   io.ReadCloser
 	offset int64
 	failed int
@@ -38,12 +40,35 @@ func newResumingBody(ctx context.Context, client *http.Client, mediaURL, id stri
 		id:     id,
 		etag:   res.Header.Get("ETag"),
 		size:   res.ContentLength,
+		end:    -1,
+		body:   res.Body,
+	}
+}
+
+func newResumingRangeBody(ctx context.Context, client *http.Client, mediaURL, id string, res *http.Response, endInclusive int64) *resumingBody {
+	return &resumingBody{
+		ctx:    ctx,
+		client: client,
+		url:    mediaURL,
+		id:     id,
+		etag:   res.Header.Get("ETag"),
+		size:   endInclusive + 1,
+		end:    endInclusive,
 		body:   res.Body,
 	}
 }
 
 func (b *resumingBody) Read(p []byte) (int, error) {
 	for {
+		if b.end >= 0 {
+			rem := b.size - b.offset
+			if rem <= 0 {
+				return 0, io.EOF
+			}
+			if int64(len(p)) > rem {
+				p = p[:rem]
+			}
+		}
 		n, err := b.body.Read(p)
 		b.offset += int64(n)
 		if n > 0 {
@@ -51,6 +76,9 @@ func (b *resumingBody) Read(p []byte) (int, error) {
 		}
 		switch {
 		case err == nil:
+			if b.end >= 0 && b.offset >= b.size {
+				return n, nil
+			}
 			return n, nil
 		case err == io.EOF && (b.size < 0 || b.offset >= b.size):
 			return n, io.EOF
@@ -109,7 +137,11 @@ func (b *resumingBody) rest() (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Range", "bytes="+strconv.FormatInt(b.offset, 10)+"-")
+	rangeHdr := "bytes=" + strconv.FormatInt(b.offset, 10) + "-"
+	if b.end >= 0 {
+		rangeHdr += strconv.FormatInt(b.end, 10)
+	}
+	req.Header.Set("Range", rangeHdr)
 	if b.etag != "" {
 		req.Header.Set("If-Range", b.etag)
 	}

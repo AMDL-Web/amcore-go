@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
+	"crypto/tls"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -736,7 +737,7 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 	var t Track
 	var keys []wrapper.SampleDecrypter
 	var ready time.Duration
-	var res *http.Response
+	var body io.ReadCloser
 
 	for attempt := 0; ; attempt++ {
 		var tm Timings
@@ -752,29 +753,18 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 			return
 		}
 		ready = time.Since(start)
-		mediaReq, err := http.NewRequestWithContext(ctx, http.MethodGet, t.MediaURL, nil)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		res, err = s.cdn.Do(mediaReq)
-		if err != nil {
-			fail(w, err)
-			return
-		}
-		if res.StatusCode == http.StatusOK {
+		var status int
+		body, status, err = openSongMedia(ctx, s.cdn, t.MediaURL, id)
+		if err == nil {
 			break
 		}
-		_ = res.Body.Close()
-		if tm.Source != "cache" || attempt > 0 {
-			fail(w, fmt.Errorf("media: HTTP %d", res.StatusCode))
+		if status == 0 || tm.Source != "cache" || attempt > 0 {
+			fail(w, err)
 			return
 		}
-		log.Printf("amhelper: song %s: cached media URL expired (HTTP %d); re-resolving", id, res.StatusCode)
+		log.Printf("amhelper: song %s: cached media URL expired (HTTP %d); re-resolving", id, status)
 		s.forgetTrack(req)
 	}
-
-	body := newResumingBody(ctx, s.cdn, t.MediaURL, id, res)
 	defer body.Close()
 
 	w.Header().Set("Content-Type", "audio/mp4")
@@ -836,14 +826,23 @@ func appleURL(raw string) bool {
 }
 
 func cdnClient(stand string) (*http.Client, error) {
+	// Use HTTP/1.1 with explicit ALPN so parallel Range workers open
+	// independent TCP flows to Apple's CDN instead of multiplexing behind one
+	// HTTP/2 TCP congestion window. Apple's CDN closes TLS handshakes that
+	// omit ALPN when HTTP/2 is disabled, so NextProtos must advertise http/1.1.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.MaxIdleConnsPerHost = 8
+	tr.ForceAttemptHTTP2 = false
+	tr.TLSNextProto = make(map[string]func(string, *tls.Conn) http.RoundTripper)
+	tr.TLSClientConfig = &tls.Config{NextProtos: []string{"http/1.1"}}
 	if stand == "" {
-		return &http.Client{}, nil
+		return &http.Client{Transport: tr}, nil
 	}
 	base, err := url.Parse(stand)
 	if err != nil || base.Host == "" {
 		return nil, fmt.Errorf("amhelper: invalid Config.Apple URL %q", stand)
 	}
-	return &http.Client{Transport: standInTransport{base: base, next: http.DefaultTransport}}, nil
+	return &http.Client{Transport: standInTransport{base: base, next: tr}}, nil
 }
 
 type standInTransport struct {
