@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 const (
@@ -105,6 +106,17 @@ func parseArm64Template(body []byte) (*arm64Template, error) {
 	return t, nil
 }
 
+// scratchFrame is one frame image the lifted chain can work on. The chain writes
+// to its frame, so each sample needs one of its own; buffers are pooled, and a
+// buffer only needs a full copy the first time a template uses it — afterwards
+// restoring the slots the block writes is enough.
+type scratchFrame struct {
+	frame []byte
+	owner *arm64Template
+}
+
+var framePool = sync.Pool{New: func() any { return &scratchFrame{frame: make([]byte, arm64FrameSize)} }}
+
 // decryptSampleArm64 runs sample's whole blocks through the lifted chain. Each
 // call starts from the template's frame and registers; the block buffer is the
 // sample itself, which the chain rewrites in place.
@@ -113,12 +125,21 @@ func (t *Template) decryptSampleArm64(sample []byte) {
 	if n == 0 {
 		return
 	}
-	block := sample[:n*16]
 	a := t.arm64
+	scratch := framePool.Get().(*scratchFrame)
+	frame := scratch.frame
+	if scratch.owner != a {
+		copy(frame, a.frame)
+		scratch.owner = a
+	} else {
+		for _, off := range arm64FrameWritten {
+			copy(frame[off:off+4], a.frame[off:off+4])
+		}
+	}
 	m := arm64Mem{
-		frame:     append([]byte(nil), a.frame...),
+		frame:     frame,
 		ctx:       a.ctx,
-		blk:       block,
+		blk:       sample[:n*16],
 		spBase:    a.bases.sp,
 		frameBase: a.bases.sp,
 		ctxBase:   a.bases.ctx,
@@ -128,6 +149,7 @@ func (t *Template) decryptSampleArm64(sample []byte) {
 	for i := 0; i < n; i++ {
 		arm64Block(&m)
 	}
+	framePool.Put(scratch)
 }
 
 // parseRegister64 reads a hex register or address; the arm64 state holds full
