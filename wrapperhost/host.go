@@ -484,7 +484,7 @@ func isExecutableFile(path string) bool {
 	if err != nil || !st.Mode().IsRegular() {
 		return false
 	}
-	if localGOOS == "windows" {
+	if localGOOS == "windows" || runtime.GOOS == "windows" {
 		return true
 	}
 	return (st.Mode() & 0o111) != 0
