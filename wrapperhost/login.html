@@ -1,64 +1,185 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Apple Music 登录 / Sign In</title>
+<title>Sign in to Apple Music</title>
 <style>
-:root{color-scheme:light dark;--bg:#f5f5f7;--card:#ffffff;--text:#1d1d1f;--muted:#6e6e73;--border:#d2d2d7;--accent:#fa233b;--accent-hover:#d91b31;--ok:#1f883d;--err:#cf222e}
-@media (prefers-color-scheme:dark){:root{--bg:#141416;--card:#1f1f23;--text:#f5f5f7;--muted:#a1a1a6;--border:#38383d}}
+:root{
+  color-scheme:light dark;
+  --bg:#f5f5f7;
+  --field:#ffffff;
+  --text:#1d1d1f;
+  --muted:#6e6e73;
+  --border:rgba(0,0,0,.16);
+  --border-strong:rgba(0,0,0,.28);
+  --accent:#fa233b;
+  --accent-hover:#d91b31;
+  --ok:#248a3d;
+  --err:#d70015;
+}
+@media (prefers-color-scheme:dark){
+  :root{
+    --bg:#171719;
+    --field:#242428;
+    --text:#f5f5f7;
+    --muted:#a1a1a6;
+    --border:rgba(255,255,255,.18);
+    --border-strong:rgba(255,255,255,.32);
+    --accent:#fa4355;
+    --accent-hover:#ff5f6e;
+    --ok:#30d158;
+    --err:#ff6961;
+  }
+}
 *{box-sizing:border-box}
-body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:var(--bg);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;padding:24px}
-.card{width:100%;max-width:400px;background:var(--card);border:1px solid var(--border);border-radius:16px;padding:28px;box-shadow:0 8px 30px rgba(0,0,0,.08)}
-h1{margin:0 0 6px;font-size:20px;font-weight:650}
-.sub{margin:0 0 20px;font-size:13px;color:var(--muted);line-height:1.5}
-label{display:block;font-size:13px;font-weight:500;margin:12px 0 6px}
-input{width:100%;padding:10px 12px;border-radius:10px;border:1px solid var(--border);background:transparent;color:var(--text);font-size:15px}
-input:focus{outline:2px solid var(--accent);border-color:transparent}
-button{width:100%;margin-top:18px;padding:11px 14px;border:0;border-radius:10px;background:var(--accent);color:#fff;font-size:15px;font-weight:600;cursor:pointer}
+html,body{height:100%}
+body{
+  margin:0;
+  min-height:100vh;
+  display:flex;
+  align-items:center;
+  justify-content:center;
+  padding:24px;
+  background:var(--bg);
+  color:var(--text);
+  font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",sans-serif;
+  font-size:13px;
+  -webkit-font-smoothing:antialiased;
+}
+.sheet{width:100%;max-width:340px;margin:0}
+.brand{display:flex;align-items:center;gap:12px;margin-bottom:10px}
+.mark{
+  width:38px;height:38px;flex:0 0 38px;border-radius:9px;
+  display:grid;place-items:center;
+  color:#fff;font-size:22px;font-weight:600;line-height:1;
+  background:linear-gradient(145deg,#fc5c7d,#fa233b 65%,#c8172b);
+  box-shadow:0 1px 2px rgba(0,0,0,.12);
+}
+h1{margin:0;font-size:20px;line-height:1.2;font-weight:650;letter-spacing:-.01em}
+.sub{margin:0 0 20px;color:var(--muted);font-size:12.5px;line-height:1.45}
+label{display:block;margin:13px 0 5px;font-size:12px;font-weight:560;color:var(--text)}
+input{
+  width:100%;height:34px;padding:0 10px;border:1px solid var(--border);border-radius:7px;
+  background:var(--field);color:var(--text);font:inherit;font-size:13px;outline:none;
+  box-shadow:0 .5px 1px rgba(0,0,0,.03);
+}
+input:focus{border-color:var(--accent);box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 22%,transparent)}
+input:disabled{opacity:.55}
+button{
+  width:100%;height:34px;margin-top:18px;border:0;border-radius:8px;
+  background:var(--accent);color:#fff;font:inherit;font-weight:600;cursor:default;
+}
 button:hover:not(:disabled){background:var(--accent-hover)}
-button:disabled{opacity:.6;cursor:default}
-.msg{margin-top:14px;font-size:13px;line-height:1.5;min-height:20px}
+button:active:not(:disabled){filter:brightness(.94)}
+button:disabled{opacity:.58}
+.msg{min-height:34px;margin-top:12px;font-size:12px;line-height:1.4;color:var(--muted)}
 .msg.err{color:var(--err)}
 .msg.ok{color:var(--ok);font-weight:600}
 .hidden{display:none}
-.foot{margin-top:16px;font-size:12px;color:var(--muted);line-height:1.4}
+.foot{margin:8px 0 0;color:var(--muted);font-size:11px;line-height:1.4;text-align:center}
+@media (prefers-color-scheme:dark){button{color:#fff}}
 </style>
 </head>
 <body>
-<div class="card">
-  <h1>Apple Music 登录 / Sign In</h1>
-  <p class="sub">仅通过本机回环地址 (127.0.0.1) 提交至本地无损解码环境，密码不会被写入日志。<br>Credentials stay on localhost (127.0.0.1) for your local lossless session.</p>
+<main class="sheet">
+  <div class="brand">
+    <div class="mark" aria-hidden="true">♪</div>
+    <h1 id="heading">Sign in to Apple Music</h1>
+  </div>
+  <p class="sub" id="subheading">Enter your Apple ID for this Mac’s local lossless session.</p>
   <form id="f" autocomplete="on">
-    <label for="u">Apple ID / 邮箱</label>
-    <input id="u" name="username" type="email" required autocomplete="username" placeholder="name@example.com">
-    <label for="p">密码 / Password</label>
+    <label id="userLabel" for="u">Apple ID</label>
+    <input id="u" name="username" type="email" required autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="name@example.com">
+    <label id="passwordLabel" for="p">Password</label>
     <input id="p" name="password" type="password" required autocomplete="current-password">
     <div id="codeWrap" class="hidden">
-      <label for="c">双重认证验证码 / 6-Digit 2FA Code</label>
+      <label id="codeLabel" for="c">Two-factor authentication code</label>
       <input id="c" name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="123456">
     </div>
-    <button id="btn" type="submit">继续 / Continue</button>
-    <div id="msg" class="msg"></div>
+    <button id="btn" type="submit">Continue</button>
+    <div id="msg" class="msg" role="status" aria-live="polite"></div>
   </form>
-  <p class="foot">此一次性页面将在 5 分钟后自动失效。/ This one-time page expires in 5 minutes.</p>
-</div>
+  <p class="foot" id="footer">One-time sign-in. This page expires in 5 minutes.</p>
+</main>
 <script>
 const sessionId = "{{SESSION_ID}}";
 const csrf = "{{CSRF_TOKEN}}";
 const submitUrl = "{{SUBMIT_URL}}";
+
+const params = new URLSearchParams(window.location.search);
+const lang = ((params.get("lang") || window.navigator.language || "en").toLowerCase().startsWith("zh")) ? "zh-CN" : "en";
+const text = {
+  "en": {
+    documentTitle: "Sign in to Apple Music",
+    heading: "Sign in to Apple Music",
+    subheading: "Enter your Apple ID for this Mac’s local lossless session.",
+    userLabel: "Apple ID",
+    passwordLabel: "Password",
+    codeLabel: "Two-factor authentication code",
+    continue: "Continue",
+    verify: "Verify",
+    signingIn: "Signing in…",
+    verifying: "Verifying the code…",
+    enterCode: "Enter the 6-digit code sent to your device",
+    success: "Signed in. This window will close.",
+    failed: "Sign-in failed",
+    requestFailed: "The local sign-in service didn’t answer",
+    done: "Done",
+    footer: "One-time sign-in. This page expires in 5 minutes."
+  },
+  "zh-CN": {
+    documentTitle: "登录 Apple Music",
+    heading: "登录 Apple Music",
+    subheading: "输入 Apple ID，用于这台 Mac 上的本地无损登录。",
+    userLabel: "Apple ID",
+    passwordLabel: "密码",
+    codeLabel: "双重认证验证码",
+    continue: "继续",
+    verify: "验证",
+    signingIn: "正在登录…",
+    verifying: "正在验证验证码…",
+    enterCode: "请输入设备收到的 6 位验证码",
+    success: "登录成功，此窗口即将关闭。",
+    failed: "登录失败",
+    requestFailed: "本地登录服务没有回应",
+    done: "完成",
+    footer: "一次性登录页面，5 分钟后失效。"
+  }
+}[lang];
+
+document.documentElement.lang = lang;
+document.title = text.documentTitle;
+document.getElementById("heading").textContent = text.heading;
+document.getElementById("subheading").textContent = text.subheading;
+document.getElementById("userLabel").textContent = text.userLabel;
+document.getElementById("passwordLabel").textContent = text.passwordLabel;
+document.getElementById("codeLabel").textContent = text.codeLabel;
+document.getElementById("footer").textContent = text.footer;
+
 const form = document.getElementById("f");
 const btn = document.getElementById("btn");
 const msg = document.getElementById("msg");
 const codeWrap = document.getElementById("codeWrap");
 const codeInput = document.getElementById("c");
 let need2fa = false;
+btn.textContent = text.continue;
 
-form.addEventListener("submit", async (e) => {
-  e.preventDefault();
+function signalSuccess() {
+  try {
+    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.signIn) {
+      window.webkit.messageHandlers.signIn.postMessage({status: "success"});
+    }
+  } catch (_) {
+    // A regular browser has no native message handler.
+  }
+}
+
+form.addEventListener("submit", async (event) => {
+  event.preventDefault();
   btn.disabled = true;
   msg.className = "msg";
-  msg.textContent = need2fa ? "正在验证双重认证码… / Verifying 2FA code…" : "正在连接本地服务并登录… / Signing in…";
+  msg.textContent = need2fa ? text.verifying : text.signingIn;
   try {
     const res = await fetch(submitUrl, {
       method: "POST",
@@ -78,23 +199,27 @@ form.addEventListener("submit", async (e) => {
       codeInput.required = true;
       codeInput.focus();
       msg.className = "msg";
-      msg.textContent = data.message || "请输入 6 位验证码 / Enter 6-digit code";
-      btn.textContent = "提交验证码 / Verify";
+      msg.textContent = text.enterCode;
+      btn.textContent = text.verify;
       btn.disabled = false;
       return;
     }
     if (data.status === "ok") {
       msg.className = "msg ok";
-      msg.textContent = data.message || "登录成功，可以关闭此页面 / Signed in, you may close this tab";
-      btn.textContent = "已完成 / Done";
+      msg.textContent = text.success;
+      btn.textContent = text.done;
+      document.getElementById("u").disabled = true;
+      document.getElementById("p").disabled = true;
+      codeInput.disabled = true;
+      signalSuccess();
       return;
     }
     msg.className = "msg err";
-    msg.textContent = data.message || "登录失败 / Sign-in failed";
+    msg.textContent = data.message || text.failed;
     btn.disabled = false;
   } catch (err) {
     msg.className = "msg err";
-    msg.textContent = "请求失败 / Request failed: " + err.message;
+    msg.textContent = text.requestFailed;
     btn.disabled = false;
   }
 });

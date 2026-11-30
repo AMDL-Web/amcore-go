@@ -75,14 +75,17 @@ type Endpoint struct {
 // Config selects the wrapper the host uses. Mode is "auto", "local", or
 // "remote". Automatic uses the remote address when one is set, otherwise the
 // local amdl-vz artifacts. ArtifactRoots are directories to search for
-// bin/amdl-vz and vz-runtime/Image + vz-runtime/amdl-vz-initramfs.cpio.gz;
-// the runtime directory itself may also be passed as a root.
+// bin/amdl-vz, vz-runtime/Image + vz-runtime/amdl-vz-initramfs.cpio.gz, and
+// bin/Apple Music Sign-In.app; the runtime directory itself may also be
+// passed as a root. SignInAppRoots are additional roots only for the sign-in
+// window app.
 type Config struct {
-	DataDir       string
-	ArtifactRoots []string
-	Mode          string
-	RemoteURL     string
-	RemoteKey     string
+	DataDir        string
+	ArtifactRoots  []string
+	SignInAppRoots []string
+	Mode           string
+	RemoteURL      string
+	RemoteKey      string
 }
 
 // AmhelperServer is the embedded amcore-go/amhelper server the host keeps in
@@ -197,6 +200,7 @@ func normalizeConfig(cfg Config) Config {
 	cfg.RemoteURL = strings.TrimRight(strings.TrimSpace(cfg.RemoteURL), "/")
 	cfg.RemoteKey = strings.TrimSpace(cfg.RemoteKey)
 	cfg.ArtifactRoots = append([]string(nil), cfg.ArtifactRoots...)
+	cfg.SignInAppRoots = append([]string(nil), cfg.SignInAppRoots...)
 	return cfg
 }
 
