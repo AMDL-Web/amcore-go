@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -281,6 +282,9 @@ func TestModeSelectionAndArtifacts(t *testing.T) {
 // A stand-in amdl-vz process proves boot, readiness, idle shutdown, and the
 // login page's availability through the same lifecycle the real VM uses.
 func TestLocalLifecycleAndIdleShutdown(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("amdl-vz is macOS-only; Windows CreateProcess requires .exe suffix")
+	}
 	oldOS, oldArch := localGOOS, localGOARCH
 	localGOOS, localGOARCH = "darwin", "arm64"
 	defer func() { localGOOS, localGOARCH = oldOS, oldArch }()
@@ -358,6 +362,12 @@ func TestLocalLifecycleAndIdleShutdown(t *testing.T) {
 // startLocal must wait until wrapper-manager reports data.ready=true so the
 // first Accounts call after a cold boot doesn't race persisted account startup.
 func TestLocalWrapperWaitsForAccountsReady(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("amdl-vz is macOS-only; Windows CreateProcess requires .exe suffix")
+	}
+	oldOS, oldArch := localGOOS, localGOARCH
+	localGOOS, localGOARCH = "darwin", "arm64"
+	defer func() { localGOOS, localGOARCH = oldOS, oldArch }()
 	t.Setenv("WRAPPERHOST_FAKE_VZ", "1")
 	t.Setenv("WRAPPERHOST_FAKE_VZ_WARMUP", "3")
 	root := t.TempDir()
