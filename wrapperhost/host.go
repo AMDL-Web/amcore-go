@@ -212,6 +212,11 @@ func normalizeConfig(cfg Config) Config {
 		cfg.Mode = "auto"
 	}
 	cfg.RemoteURL = strings.TrimRight(strings.TrimSpace(cfg.RemoteURL), "/")
+	if cfg.RemoteURL != "" {
+		if normalized, err := NormalizeRemoteURL(cfg.RemoteURL); err == nil {
+			cfg.RemoteURL = normalized
+		}
+	}
 	cfg.RemoteKey = strings.TrimSpace(cfg.RemoteKey)
 	cfg.ArtifactRoots = append([]string(nil), cfg.ArtifactRoots...)
 	cfg.SignInAppRoots = append([]string(nil), cfg.SignInAppRoots...)
@@ -896,27 +901,97 @@ func accountsFromStatus(instances []Account, regions []string, name string) []Ac
 	return []Account{}
 }
 
+// NormalizeRemoteURL trims raw and prepends a default scheme when omitted:
+// http:// for loopback, local/LAN hosts (localhost, *.local, *.lan, single-label
+// hostnames, bare IPs) or explicit non-443 ports; https:// for public domains.
+// Explicit non-HTTP schemes (e.g. ftp://) are rejected.
+func NormalizeRemoteURL(raw string) (string, error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return "", &Error{Code: "setup", Message: "enter the wrapper address"}
+	}
+	if strings.Contains(s, "://") {
+		lower := strings.ToLower(s)
+		if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
+			return "", &Error{Code: "setup", Message: "wrapper address must start with http:// or https://"}
+		}
+	} else {
+		s = defaultRemoteScheme(s) + "://" + strings.TrimLeft(s, "/")
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" || strings.ContainsAny(u.Host, " \t\r\n") {
+		return "", &Error{Code: "setup", Message: "invalid wrapper address"}
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func defaultRemoteScheme(rawNoScheme string) string {
+	u, err := url.Parse("http://" + strings.TrimLeft(rawNoScheme, "/"))
+	if err != nil {
+		return "https"
+	}
+	if port := u.Port(); port != "" {
+		if port == "443" {
+			return "https"
+		}
+		return "http"
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "https"
+	}
+	if host == "localhost" ||
+		strings.HasSuffix(host, ".localhost") ||
+		strings.HasSuffix(host, ".local") ||
+		strings.HasSuffix(host, ".lan") ||
+		strings.HasSuffix(host, ".internal") ||
+		strings.HasSuffix(host, ".home") ||
+		!strings.Contains(host, ".") ||
+		net.ParseIP(host) != nil {
+		return "http"
+	}
+	return "https"
+}
+
 // ProbeRemote connects to remoteURL with optional remoteKey and reports its
 // available accounts without changing the host's active configuration or
-// stopping a running local wrapper.
+// stopping a running local wrapper. When remoteURL omits a scheme, ProbeRemote
+// infers http:// or https:// and falls back to the other scheme if the first
+// fails to connect.
 func (h *Host) ProbeRemote(ctx context.Context, remoteURL, remoteKey string) (RemoteProbe, error) {
-	baseURL := strings.TrimRight(strings.TrimSpace(remoteURL), "/")
-	if baseURL == "" {
-		return RemoteProbe{}, &Error{Code: "setup", Message: "enter the wrapper address"}
-	}
-	lower := strings.ToLower(baseURL)
-	if !strings.HasPrefix(lower, "http://") && !strings.HasPrefix(lower, "https://") {
-		return RemoteProbe{}, &Error{Code: "setup", Message: "wrapper address must start with http:// or https://"}
-	}
-	parsed, err := url.Parse(baseURL)
-	if err != nil || parsed.Host == "" {
-		return RemoteProbe{}, &Error{Code: "setup", Message: "invalid wrapper address"}
+	trimmed := strings.TrimSpace(remoteURL)
+	primary, err := NormalizeRemoteURL(trimmed)
+	if err != nil {
+		return RemoteProbe{}, err
 	}
 	key := strings.TrimSpace(remoteKey)
 	if ctx == nil {
 		ctx = context.Background()
 	}
 
+	probe, err := h.probeRemoteOnce(ctx, primary, key)
+	if err == nil || strings.Contains(trimmed, "://") {
+		return probe, err
+	}
+	// Only fall back to the alternate scheme on connection/TLS failures; an
+	// explicit HTTP response (e.g. 401 rejected key) already reached the host.
+	var he *Error
+	if errors.As(err, &he) && he.Message != "can't reach the wrapper; check the wrapper address and key" {
+		return probe, err
+	}
+	var alt string
+	if strings.HasPrefix(primary, "https://") {
+		alt = "http://" + strings.TrimPrefix(primary, "https://")
+	} else {
+		alt = "https://" + strings.TrimPrefix(primary, "http://")
+	}
+	if altProbe, altErr := h.probeRemoteOnce(ctx, alt, key); altErr == nil {
+		return altProbe, nil
+	}
+	return probe, err
+}
+
+func (h *Host) probeRemoteOnce(ctx context.Context, baseURL, key string) (RemoteProbe, error) {
 	var env struct {
 		Code int    `json:"code"`
 		Msg  string `json:"msg"`

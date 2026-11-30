@@ -481,6 +481,57 @@ func TestProbeRemote(t *testing.T) {
 	if probe.StatusSupported || len(probe.Accounts) != 0 {
 		t.Fatalf("unexpected 404 probe: %+v", probe)
 	}
+
+	// 4. Bare host:port without scheme auto-completes to http:// and connects.
+	bareAddr := strings.TrimPrefix(srv.URL, "http://")
+	probe, err = h.ProbeRemote(context.Background(), bareAddr, "")
+	if err != nil {
+		t.Fatalf("ProbeRemote bare host:port (%q): %v", bareAddr, err)
+	}
+	if probe.URL != srv.URL {
+		t.Fatalf("ProbeRemote bare URL = %q, want %q", probe.URL, srv.URL)
+	}
+}
+
+func TestNormalizeRemoteURL(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"https://wrapper.example.com/", "https://wrapper.example.com", false},
+		{"http://token.lan/", "http://token.lan", false},
+		{"wrapper.example.com", "https://wrapper.example.com", false},
+		{"wrapper.example.com/api/", "https://wrapper.example.com/api", false},
+		{"wrapper.example.com:443", "https://wrapper.example.com:443", false},
+		{"wrapper.example.com:8080", "http://wrapper.example.com:8080", false},
+		{"token.lan", "http://token.lan", false},
+		{"myhost.local", "http://myhost.local", false},
+		{"localhost", "http://localhost", false},
+		{"localhost:12340", "http://localhost:12340", false},
+		{"127.0.0.1:12340", "http://127.0.0.1:12340", false},
+		{"192.168.1.50", "http://192.168.1.50", false},
+		{"[::1]:12340", "http://[::1]:12340", false},
+		{"nas", "http://nas", false},
+		{"ftp://wrapper.example.com", "", true},
+		{"", "", true},
+	}
+	for _, tc := range cases {
+		got, err := NormalizeRemoteURL(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("NormalizeRemoteURL(%q) = %q, want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil {
+			t.Errorf("NormalizeRemoteURL(%q) err = %v", tc.in, err)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeRemoteURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
 }
 
 func TestMain(m *testing.M) {
