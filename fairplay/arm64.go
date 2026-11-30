@@ -133,7 +133,7 @@ func (t *Template) decryptSampleArm64(sample []byte) {
 		scratch.owner = a
 	} else {
 		for _, off := range arm64FrameWritten {
-			copy(frame[off:off+4], a.frame[off:off+4])
+			copy(frame[off:off+8], a.frame[off:off+8])
 		}
 	}
 	m := arm64Mem{

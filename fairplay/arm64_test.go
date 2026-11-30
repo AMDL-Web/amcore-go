@@ -1,8 +1,10 @@
 package fairplay
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -66,4 +68,58 @@ func BenchmarkArm64Decrypt(b *testing.B) {
 		copy(buf, sample)
 		tmpl.DecryptSample(buf)
 	}
+}
+
+// TestArm64FramePoolRestores8ByteSlots ensures reusing a pooled scratchFrame
+// restores all 8 bytes of every written frame slot (including st8 slots) and
+// produces identical plaintext across concurrent and repeated calls.
+func TestArm64FramePoolRestores8ByteSlots(t *testing.T) {
+	raw, err := os.ReadFile("data/template.json")
+	if err != nil {
+		t.Skip("data/template.json not present")
+	}
+	tmpl, err := ParseTemplate(raw)
+	if err != nil {
+		t.Fatalf("ParseTemplate: %v", err)
+	}
+	if tmpl.arm64 == nil {
+		t.Fatal("template did not parse as arm64")
+	}
+
+	// Poison the upper 4 bytes of every written slot in a pooled scratchFrame
+	// owned by tmpl.arm64, then verify decryptSampleArm64 restores all 8 bytes.
+	sample := make([]byte, 0x4af6)
+	for i := range sample {
+		sample[i] = byte(i*31 + 7)
+	}
+	want := append([]byte(nil), sample...)
+	tmpl.DecryptSample(want)
+
+	dirty := &scratchFrame{
+		frame: append([]byte(nil), tmpl.arm64.frame...),
+		owner: tmpl.arm64,
+	}
+	for _, off := range arm64FrameWritten {
+		for k := uint32(0); k < 8; k++ {
+			dirty.frame[off+k] ^= 0xff
+		}
+	}
+	framePool.Put(dirty)
+
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for iter := 0; iter < 16; iter++ {
+				got := append([]byte(nil), sample...)
+				tmpl.DecryptSample(got)
+				if !bytes.Equal(got, want) {
+					t.Errorf("concurrent/reused decrypt diverged on iter %d", iter)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
 }
