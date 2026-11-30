@@ -146,18 +146,21 @@ func (c *Cache) open(id, quality string) (*os.File, *StreamInfo, bool) {
 
 // Download fetches the song of the stream st, asked for as ask, into a file,
 // to keep once it has all come in; or into memory, if the cache would not
-// keep it.
-func (c *Cache) Download(id, ask string, st *StreamInfo) *Download {
+// keep it. The cache's own client and agent are used where opts doesn't say.
+func (c *Cache) Download(ctx context.Context, id, ask string, st *StreamInfo, opts DownloadOptions) *Download {
 	part := c.part(st)
-	opts := DownloadOptions{}
 	if c != nil {
-		opts.Client = c.Client
-		opts.UserAgent = c.UserAgent
+		if opts.Client == nil {
+			opts.Client = c.Client
+		}
+		if opts.UserAgent == "" {
+			opts.UserAgent = c.UserAgent
+		}
 	}
 	if part == nil {
-		return StartDownload(context.Background(), st.URL, st.Size, nil, nil, opts)
+		return StartDownload(ctx, st.URL, st.Size, nil, nil, opts)
 	}
-	return StartDownload(context.Background(), st.URL, st.Size, part, func(path string, n int64) (string, bool) {
+	return StartDownload(ctx, st.URL, st.Size, part, func(path string, n int64) (string, bool) {
 		return c.keep(id, ask, st, path, n)
 	}, opts)
 }

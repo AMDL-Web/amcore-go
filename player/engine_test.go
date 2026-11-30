@@ -3,7 +3,6 @@ package player
 import (
 	"context"
 	"errors"
-	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	ammp4 "github.com/AMDL-Web/amcore-go/mp4"
+	"github.com/AMDL-Web/amcore-go/player/audio"
 )
 
 func TestNormalizeGain(t *testing.T) {
@@ -59,19 +59,19 @@ func TestEnginePlaybackLifecycleAndNaturalEnd(t *testing.T) {
 	defer srv.Close()
 
 	ended := make(chan EndedEvent, 2)
-	e := NewEngine(func(ev EndedEvent) { ended <- ev })
+	e := NewEngine(Events{Ended: func(ev EndedEvent) { ended <- ev }})
 	defer e.Close()
 	e.Configure(true, false)
 	e.SetVolume(0)
 
-	h, err := e.OpenStream(context.Background(), "k1", "t1", srv.URL+"/t1.m4a", nil, 3*time.Second, nil, Format{Codec: "aac"})
+	h, err := e.OpenTrack(context.Background(), TrackRequest{Key: "k1", TrackID: "t1", URL: srv.URL + "/t1.m4a", ExpectedDuration: 3 * time.Second, Format: Format{Codec: "aac"}})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if h.Format.SampleRate != 44100 {
 		t.Fatalf("sample rate %d, want 44100", h.Format.SampleRate)
 	}
-	act, err := e.Activate(h, 2800*time.Millisecond, 1)
+	act, err := e.Activate(h, ActivationRequest{Position: 2800 * time.Millisecond, Generation: 1})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -118,7 +118,7 @@ func TestEngineRejectsStaleGeneration(t *testing.T) {
 	}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.Write(b) }))
 	defer srv.Close()
-	e := NewEngine(nil)
+	e := NewEngine(Events{})
 	defer e.Close()
 	e.SetVolume(0)
 	if !e.BeginGeneration(2) {
@@ -127,30 +127,40 @@ func TestEngineRejectsStaleGeneration(t *testing.T) {
 	if e.BeginGeneration(1) {
 		t.Fatal("stale generation accepted")
 	}
-	h, err := e.OpenStream(context.Background(), "old", "old", srv.URL, nil, 0, nil, Format{})
+	h, err := e.OpenTrack(context.Background(), TrackRequest{Key: "old", TrackID: "old", URL: srv.URL})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := e.Activate(h, 0, 1); !errors.Is(err, context.Canceled) {
+	if _, err := e.Activate(h, ActivationRequest{Generation: 1}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("stale activation: %v", err)
 	}
 }
 
-// blockingStream blocks in Read until release, for the starvation watcher.
+// blockingStream blocks in its first Read until release, and in its second
+// until next, for the starvation watcher; reads after those decode silence.
 type blockingStream struct {
 	release chan struct{}
+	next    chan struct{}
+	reads   atomic.Int64
 }
 
-func (b blockingStream) SampleRate() int         { return 44100 }
-func (b blockingStream) Channels() int           { return 2 }
-func (b blockingStream) Len() int64              { return 44100 }
-func (b blockingStream) SetPosition(int64) error { return nil }
-func (b blockingStream) Read(p []float32) (int, error) {
-	<-b.release
-	return 0, io.EOF
+func (b *blockingStream) SampleRate() int         { return 44100 }
+func (b *blockingStream) Channels() int           { return 2 }
+func (b *blockingStream) Len() int64              { return 44100 * 600 }
+func (b *blockingStream) SetPosition(int64) error { return nil }
+func (b *blockingStream) Read(p []float32) (int, error) {
+	switch b.reads.Add(1) {
+	case 1:
+		<-b.release
+	case 2:
+		if b.next != nil {
+			<-b.next
+		}
+	}
+	return len(p), nil
 }
-func (b blockingStream) Close() error                   { return nil }
-func (b blockingStream) Source() (*Download, *Spectrum) { return nil, nil }
+func (b *blockingStream) Close() error                   { return nil }
+func (b *blockingStream) Source() (*Download, *Spectrum) { return nil, nil }
 
 // A stream read that waits for bytes says it is starved after StarvedAfter,
 // and says so no more when it returns.
@@ -160,7 +170,7 @@ func TestWatchedStarvation(t *testing.T) {
 	nanos.Store(time.Unix(1, 0).UnixNano())
 	now := func() time.Time { return time.Unix(0, nanos.Load()) }
 	ended := make(chan struct{}, 1)
-	w := Watch(blockingStream{release: release}, now, func() { ended <- struct{}{} })
+	w := Watch(&blockingStream{release: release}, now, func() { ended <- struct{}{} })
 	buf := make([]float32, 2)
 	done := make(chan struct{})
 	go func() {
@@ -184,5 +194,270 @@ func TestWatchedStarvation(t *testing.T) {
 	}
 	if w.Starved() {
 		t.Fatal("still starved after the read")
+	}
+}
+
+func m4aServer(t *testing.T) (*httptest.Server, *[]byte, *int32) {
+	t.Helper()
+	b, err := os.ReadFile("testdata/seek-aac-frag.m4a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var requests int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&requests, 1)
+		_, _ = w.Write(b)
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &b, &requests
+}
+
+func waitFor(t *testing.T, what string, timeout time.Duration, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if ok() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for %s", what)
+}
+
+// A song the cache kept opens without its URL or another download, so that it
+// starts at once and plays offline.
+func TestEngineOpensKeptSongWithoutURL(t *testing.T) {
+	srv, bytesPtr, requests := m4aServer(t)
+	b := *bytesPtr
+	cache := NewCache(t.TempDir(), 32<<20)
+	e := NewEngine(Events{}, WithCache(cache))
+	defer e.Close()
+	e.SetVolume(0)
+
+	h, err := e.OpenTrack(context.Background(), TrackRequest{
+		Key: "first", TrackID: "song", CacheID: "song", Quality: "high", URL: srv.URL + "/song.m4a",
+		Info: &StreamInfo{Type: "m4a", Quality: "high", Size: int64(len(b)), Gain: -3},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the download to be kept", 2*time.Second, func() bool {
+		p, _ := h.Download.Progress(), true
+		return p == 1
+	})
+	h.Close()
+
+	probe, err := e.OpenTrack(context.Background(), TrackRequest{
+		Key: "probe", TrackID: "song", CacheID: "song", Quality: "high",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer probe.Close()
+	if got := atomic.LoadInt32(requests); got != 1 {
+		t.Fatalf("downloaded %d times, want once", got)
+	}
+	if probe.Info == nil || probe.Info.Gain != -3 || probe.Format.SampleRate != 44100 {
+		t.Fatalf("kept stream info %+v, format %+v", probe.Info, probe.Format)
+	}
+
+	miss, err := e.OpenTrack(context.Background(), TrackRequest{TrackID: "other", Quality: "high"})
+	if !errors.Is(err, ErrCacheMiss) || miss != nil {
+		t.Fatalf("cache-only miss: handle %v, error %v", miss, err)
+	}
+}
+
+// A prefetch is claimed by key, a failed one doesn't occupy the slot, and a
+// newer prefetch cancels the one it replaces.
+func TestEnginePrefetchSlot(t *testing.T) {
+	e := NewEngine(Events{})
+	defer e.Close()
+
+	fail := errors.New("not now")
+	done := e.Prefetch(context.Background(), "bad", func(context.Context) (*TrackHandle, error) { return nil, fail })
+	if err := <-done; !errors.Is(err, fail) {
+		t.Fatalf("prefetch error %v", err)
+	}
+	if key := e.AheadKey(); key != "" {
+		t.Fatalf("failed prefetch still ahead as %q", key)
+	}
+
+	started := make(chan context.Context, 1)
+	e.Prefetch(context.Background(), "old", func(ctx context.Context) (*TrackHandle, error) {
+		started <- ctx
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	oldCtx := <-started
+	h := &TrackHandle{TrackID: "new", done: make(chan struct{})}
+	done = e.Prefetch(context.Background(), "new", func(context.Context) (*TrackHandle, error) { return h, nil })
+	select {
+	case <-oldCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("the newer prefetch didn't cancel the old one")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := e.ClaimAhead(context.Background(), "new"); got != h {
+		t.Fatalf("claimed %v, want the new track", got)
+	}
+	if key := e.AheadKey(); key != "" {
+		t.Fatalf("claimed track still ahead as %q", key)
+	}
+}
+
+// Where a pause can't be heard at once, playback fades out before the output
+// pauses; playing again fades it back in.
+func TestEnginePauseFadesOutAndResumeFadesIn(t *testing.T) {
+	srv, _, _ := m4aServer(t)
+	wasPauseAtOnce := pauseAtOnce
+	pauseAtOnce = func(*audio.Player) bool { return false }
+	defer func() { pauseAtOnce = wasPauseAtOnce }()
+	defer audio.SetVolume(audio.Volume())
+	audio.SetVolume(0)
+
+	e := NewEngine(Events{}, WithFades())
+	defer e.Close()
+	e.SetVolume(0.8)
+	h, err := e.OpenTrack(context.Background(), TrackRequest{TrackID: "song", URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Activate(h, ActivationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	e.Pause()
+	if !h.Player.Playing() {
+		t.Fatal("paused before the fadeout")
+	}
+	waitFor(t, "the pause after the fadeout", time.Second, func() bool { return !h.Player.Playing() })
+	if !e.fade.Silent() {
+		t.Fatal("not silent after the fadeout")
+	}
+	if _, err := e.Resume(); err != nil {
+		t.Fatal(err)
+	}
+	if !h.Player.Playing() {
+		t.Fatal("didn't play again")
+	}
+}
+
+// A seek while playing lands through the engine's pause-and-play jump, while
+// the state already reports where it goes; paused, it lands at once.
+func TestEngineSeekFadesOnlyWhilePlaying(t *testing.T) {
+	srv, _, _ := m4aServer(t)
+	wasPauseAtOnce := pauseAtOnce
+	pauseAtOnce = func(out *audio.Player) bool { out.Pause(); return true }
+	defer func() { pauseAtOnce = wasPauseAtOnce }()
+	defer audio.SetVolume(audio.Volume())
+	audio.SetVolume(0)
+
+	e := NewEngine(Events{}, WithFades())
+	defer e.Close()
+	e.SetVolume(0.8)
+	h, err := e.OpenTrack(context.Background(), TrackRequest{TrackID: "song", URL: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Activate(h, ActivationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	st, err := e.Seek(time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Position != time.Second || e.State().Position != time.Second {
+		t.Fatalf("seek state %+v, engine %+v", st, e.State())
+	}
+	waitFor(t, "the playing seek to land", time.Second, func() bool {
+		return h.Player.Position() >= time.Second && h.Player.Playing()
+	})
+
+	e.Pause()
+	waitFor(t, "the pause", time.Second, func() bool { return !h.Player.Playing() })
+	if _, err := e.Seek(500 * time.Millisecond); err != nil {
+		t.Fatal(err)
+	}
+	if pos := h.Player.Position(); pos < 450*time.Millisecond || pos > 550*time.Millisecond {
+		t.Fatalf("paused seek landed at %v", pos)
+	}
+	if e.State().Starved {
+		t.Fatal("starved with the whole test song already in")
+	}
+}
+
+// The engine reports a stream starting and stopping waiting for bytes as
+// buffering, without the UI polling for it.
+func TestEngineReportsBuffering(t *testing.T) {
+	release := make(chan struct{})
+	var nanos atomic.Int64
+	nanos.Store(time.Unix(1, 0).UnixNano())
+	now := func() time.Time { return time.Unix(0, nanos.Load()) }
+	next := make(chan struct{})
+	w := Watch(&blockingStream{release: release, next: next}, now, nil)
+	events := make(chan BufferingEvent, 4)
+	e := NewEngine(Events{Buffering: func(ev BufferingEvent) { events <- ev }})
+	defer e.Close()
+	h := &TrackHandle{
+		TrackID:  "blocking",
+		Player:   audio.NewPlayer(w),
+		Stream:   w,
+		Duration: 10 * time.Minute,
+		done:     make(chan struct{}),
+	}
+	if _, err := e.Activate(h, ActivationRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, "the blocked read to start", time.Second, func() bool { return w.since.Load() != 0 })
+	nanos.Add(int64(StarvedAfter))
+	select {
+	case ev := <-events:
+		if !ev.Buffering || ev.TrackID != "blocking" {
+			t.Fatalf("buffering event %+v", ev)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("no buffering event")
+	}
+	close(release)
+	deadline := time.Now().Add(time.Second)
+	for {
+		select {
+		case ev := <-events:
+			if !ev.Buffering {
+				close(next)
+				return
+			}
+		case <-time.After(time.Until(deadline)):
+			t.Fatalf("no end-of-buffering event: since %d now %d starved %v state %+v", w.since.Load(), now().UnixNano(), w.Starved(), e.State())
+		}
+	}
+}
+
+// The spectrum tap is measured only for an engine that asks for it.
+func TestEngineSpectrumIsOptIn(t *testing.T) {
+	srv, _, _ := m4aServer(t)
+	plain := NewEngine(Events{})
+	defer plain.Close()
+	h, err := plain.OpenTrack(context.Background(), TrackRequest{TrackID: "plain", URL: srv.URL + "/plain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, spec := h.Stream.Source()
+	if spec != nil {
+		t.Fatal("measured the spectrum without WithSpectrum")
+	}
+	h.Close()
+
+	measured := NewEngine(Events{}, WithSpectrum())
+	defer measured.Close()
+	h, err = measured.OpenTrack(context.Background(), TrackRequest{TrackID: "measured", URL: srv.URL + "/measured"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	_, spec = h.Stream.Source()
+	if spec == nil {
+		t.Fatal("no spectrum measured with WithSpectrum")
 	}
 }

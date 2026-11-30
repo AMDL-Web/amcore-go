@@ -87,8 +87,8 @@ type DecodedStream struct {
 }
 
 // openDecoded opens dl with open, one of MyGo's decoders, which must decode to
-// mono or stereo.
-func openDecoded(dl *Download, open func(io.ReadSeeker) (audio.Decoder, error)) (*DecodedStream, error) {
+// mono or stereo. Its spectrum is measured only where measure asks for it.
+func openDecoded(dl *Download, open func(io.ReadSeeker) (audio.Decoder, error), measure bool) (*DecodedStream, error) {
 	d, err := open(&downloadFile{dl: dl})
 	if err != nil {
 		return nil, err
@@ -96,14 +96,24 @@ func openDecoded(dl *Download, open func(io.ReadSeeker) (audio.Decoder, error)) 
 	if ch := d.Channels(); ch < 1 || ch > 2 {
 		return nil, errors.New("player: unsupported channel count")
 	}
-	return &DecodedStream{Decoder: d, dl: dl, ch: d.Channels(), spec: newSpectrum(d.SampleRate()), drop: dl.Close}, nil
+	var spec *Spectrum
+	if measure {
+		spec = newSpectrum(d.SampleRate())
+	}
+	return &DecodedStream{Decoder: d, dl: dl, ch: d.Channels(), spec: spec, drop: dl.Close}, nil
 }
 
-// OpenMP4Stream opens an .m4a, of ALAC or AAC, HE-AAC among it. One cut into
-// fragments, as a stream for DASH is, plays as its fragments come, its length
-// from its index.
+// openMP4Stream opens an .m4a as OpenMP4Stream does, measuring its spectrum
+// only where measure asks for it.
+func openMP4Stream(dl *Download, measure bool) (*DecodedStream, error) {
+	return openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) { return mp4.NewDecoder(r) }, measure)
+}
+
+// OpenMP4Stream opens an .m4a, of ALAC or AAC, HE-AAC among it, measuring the
+// spectrum of what it decodes. One cut into fragments, as a stream for DASH
+// is, plays as its fragments come, its length from its index.
 func OpenMP4Stream(dl *Download) (*DecodedStream, error) {
-	return openDecoded(dl, func(r io.ReadSeeker) (audio.Decoder, error) { return mp4.NewDecoder(r) })
+	return openMP4Stream(dl, true)
 }
 
 func (s *DecodedStream) Read(dst []float32) (int, error) {

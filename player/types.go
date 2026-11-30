@@ -119,7 +119,7 @@ func StreamGain(st *StreamInfo, album bool) float64 {
 		return 1
 	}
 	gain, peak := st.Gain, st.Peak
-	if album {
+	if album && (st.AlbumGain != 0 || st.AlbumPeak != 0) {
 		gain, peak = st.AlbumGain, st.AlbumPeak
 	}
 	return NormalizeGain(gain, peak)

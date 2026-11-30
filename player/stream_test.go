@@ -67,7 +67,7 @@ func TestStreamIntoCache(t *testing.T) {
 	ref := decodeAll(t, b)
 
 	st := &StreamInfo{URL: srv.URL + "/whole", Size: int64(len(b)), Quality: "high", Type: "m4a"}
-	s, err := OpenMP4Stream(c.Download("1", "high", st))
+	s, err := OpenMP4Stream(c.Download(context.Background(), "1", "high", st, DownloadOptions{}))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -90,7 +90,7 @@ func TestStreamIntoCache(t *testing.T) {
 		dl.Close()
 	}
 
-	cut := c.Download("2", "high", &StreamInfo{URL: srv.URL + "/cut", Size: int64(len(b)), Quality: "high", Type: "m4a"})
+	cut := c.Download(context.Background(), "2", "high", &StreamInfo{URL: srv.URL + "/cut", Size: int64(len(b)), Quality: "high", Type: "m4a"}, DownloadOptions{})
 	cut.waitFor(int64(len(b) / 2))
 	cut.Close()
 	for start := time.Now(); time.Since(start) < 2*time.Second; time.Sleep(10 * time.Millisecond) {
@@ -122,7 +122,7 @@ func TestCacheKeepsOnlyKnownNames(t *testing.T) {
 	c := NewCache(dir, 1<<30)
 
 	for _, tc := range []struct{ quality, typ string }{{"/../../pwned", "m4a"}, {"high", "/../../pwned"}} {
-		dl := c.Download("1", tc.quality, &StreamInfo{URL: srv.URL, Size: int64(len(b)), Type: tc.typ})
+		dl := c.Download(context.Background(), "1", tc.quality, &StreamInfo{URL: srv.URL, Size: int64(len(b)), Type: tc.typ}, DownloadOptions{})
 		dl.waitFor(int64(len(b)))
 		dl.Close()
 		for start := time.Now(); time.Since(start) < 2*time.Second; time.Sleep(10 * time.Millisecond) {
