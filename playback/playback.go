@@ -211,10 +211,12 @@ var ErrNoWrapper = errors.New("no wrapper configured")
 func NoWrapper(err error) bool { return errors.Is(err, ErrNoWrapper) }
 
 type state struct {
-	AAC      map[string]aacEntry   `json:"aac,omitempty"`
-	AACOrder []string              `json:"aacOrder,omitempty"`
-	Audio    map[string]audioEntry `json:"audio,omitempty"`
-	NoAudio  map[string]int64      `json:"noAudio,omitempty"`
+	AAC           map[string]aacEntry   `json:"aac,omitempty"`
+	AACOrder      []string              `json:"aacOrder,omitempty"`
+	Widevine      map[string]string     `json:"widevine,omitempty"`
+	WidevineOrder []string              `json:"widevineOrder,omitempty"`
+	Audio         map[string]audioEntry `json:"audio,omitempty"`
+	NoAudio       map[string]int64      `json:"noAudio,omitempty"`
 }
 
 type aacEntry struct {

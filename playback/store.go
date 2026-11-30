@@ -9,10 +9,11 @@ import (
 )
 
 const (
-	aacCacheEntries = 3000
-	audioCacheFor   = 7 * 24 * time.Hour
-	noAudioCacheFor = 7 * 24 * time.Hour
-	stateFileName   = "playback.json"
+	aacCacheEntries      = 3000
+	widevineCacheEntries = 3000
+	audioCacheFor        = 7 * 24 * time.Hour
+	noAudioCacheFor      = 7 * 24 * time.Hour
+	stateFileName        = "playback.json"
 )
 
 func (r *Resolver) loadState() {
@@ -40,6 +41,17 @@ func (r *Resolver) loadState() {
 			r.state.AACOrder = append(r.state.AACOrder, id)
 		}
 		sort.Strings(r.state.AACOrder)
+	}
+	if st.Widevine != nil {
+		r.state.Widevine = st.Widevine
+	}
+	if len(st.WidevineOrder) != 0 {
+		r.state.WidevineOrder = st.WidevineOrder
+	} else {
+		for id := range r.state.Widevine {
+			r.state.WidevineOrder = append(r.state.WidevineOrder, id)
+		}
+		sort.Strings(r.state.WidevineOrder)
 	}
 	now := time.Now().UnixMilli()
 	if st.Audio != nil {
@@ -103,6 +115,34 @@ func (r *Resolver) rememberAAC(id string, ent aacEntry) {
 		old := r.state.AACOrder[0]
 		r.state.AACOrder = r.state.AACOrder[1:]
 		delete(r.state.AAC, old)
+	}
+	r.saveStateLocked()
+}
+
+func (r *Resolver) cachedWidevine(kid string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key, ok := r.state.Widevine[kid]
+	return key, ok
+}
+
+func (r *Resolver) rememberWidevine(kid, key string) {
+	if kid == "" || key == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.state.Widevine == nil {
+		r.state.Widevine = map[string]string{}
+	}
+	if _, existed := r.state.Widevine[kid]; !existed {
+		r.state.WidevineOrder = append(r.state.WidevineOrder, kid)
+	}
+	r.state.Widevine[kid] = key
+	for len(r.state.WidevineOrder) > widevineCacheEntries {
+		old := r.state.WidevineOrder[0]
+		r.state.WidevineOrder = r.state.WidevineOrder[1:]
+		delete(r.state.Widevine, old)
 	}
 	r.saveStateLocked()
 }

@@ -131,10 +131,27 @@ func decodeKID(raw string) ([]byte, error) {
 	return nil, errors.New("invalid base64 key id")
 }
 
+// widevineKeyID is a KID in the form it is cached by: the lowercase hex of
+// its last sixteen bytes, which is the content key id Apple's playlists use.
+func widevineKeyID(raw string) string {
+	kid, err := decodeKID(raw)
+	if err != nil || len(kid) == 0 {
+		return ""
+	}
+	if len(kid) > 16 {
+		kid = kid[len(kid)-16:]
+	}
+	return hex.EncodeToString(kid)
+}
+
 func (r *Resolver) contentKey(ctx context.Context, id string, media *hls.AACLCMedia) (string, error) {
 	kid, err := decodeKID(media.KID)
 	if err != nil {
 		return "", errorf("widevine", "unavailable", err, "")
+	}
+	kidKey := widevineKeyID(media.KID)
+	if key, ok := r.cachedWidevine(kidKey); ok {
+		return key, nil
 	}
 	session, err := widevine.NewSession(kid)
 	if err != nil {
@@ -166,13 +183,17 @@ func (r *Resolver) contentKey(ctx context.Context, id string, media *hls.AACLCMe
 	}
 	for _, k := range content {
 		if len(kid) >= 16 && bytes.Equal(k.KID, kid[len(kid)-16:]) {
-			return hex.EncodeToString(k.Key), nil
+			key := hex.EncodeToString(k.Key)
+			r.rememberWidevine(kidKey, key)
+			return key, nil
 		}
 	}
 	if len(content) == 0 {
 		return "", errorf("widevine license", "unavailable", nil, "Apple Music sent no content key")
 	}
-	return hex.EncodeToString(content[0].Key), nil
+	key := hex.EncodeToString(content[0].Key)
+	r.rememberWidevine(kidKey, key)
+	return key, nil
 }
 
 func (r *Resolver) materializeAAC(ctx context.Context, plan *streamPlan) (*Stream, error) {

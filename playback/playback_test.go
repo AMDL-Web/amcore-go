@@ -117,6 +117,76 @@ func TestResolveAACFromCacheRegistersWithAmhelper(t *testing.T) {
 	}
 }
 
+// A Widevine content key kept by KID is used when the song's own entry was
+// evicted or never written, so webPlayback and the playlist still answer the
+// media URL but the license server is not asked again.
+func TestResolveAACUsesWidevineKeyCachedByKID(t *testing.T) {
+	dir := t.TempDir()
+	const keyHex = "01010101010101010101010101010101"
+	st := state{
+		Widevine:      map[string]string{"00000000000000000000000000000000": keyHex},
+		WidevineOrder: []string{"00000000000000000000000000000000"},
+		Audio:         map[string]audioEntry{},
+		NoAudio:       map[string]int64{},
+	}
+	raw, _ := json.Marshal(st)
+	if err := os.WriteFile(filepath.Join(dir, stateFileName), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := &captured{}
+	var serverURL string
+	r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
+		rec.note(req)
+		w.Header().Set("Content-Type", "application/json")
+		switch req.URL.Path {
+		case "/webPlayback":
+			_ = json.NewEncoder(w).Encode(map[string]any{"songList": []any{map[string]any{"hls-playlist-url": serverURL + "/plist"}}})
+		case "/plist":
+			w.Header().Set("Content-Type", "application/vnd.apple.mpegurl")
+			_, _ = w.Write([]byte(`#EXTM3U
+#EXT-X-KEY:METHOD=SAMPLE-AES-CTR,URI="data:text/plain;base64,AAAAAAAAAAAAAAAAAAAAAA==",KEYFORMAT="urn:uuid:edef8ba9-79d6-4ace-a3c8-27dcd51d21ed"
+#EXT-X-MAP:URI="track.mp4",BYTERANGE="800@0"
+#EXTINF:10.0,
+track.mp4
+`))
+		case "/license":
+			t.Error("the license server was asked for a key already kept by KID")
+			http.Error(w, "no", http.StatusTeapot)
+		case "/s/aac/100":
+			_ = json.NewEncoder(w).Encode(map[string]any{"loudness": map[string]any{"lkfs": -10, "peak": .8}})
+		default:
+			http.NotFound(w, req)
+		}
+	}, func(cfg *Config) { cfg.CacheDir = dir })
+	serverURL = ts.URL
+	defer ts.Close()
+
+	stream, err := r.Resolve(context.Background(), Request{ID: "100", Kind: KindCatalog, Quality: "high"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stream.URL != ts.URL+"/s/aac/100.m4a" {
+		t.Fatalf("stream %+v", stream)
+	}
+	for _, path := range rec.all() {
+		if strings.HasPrefix(path, "/license") {
+			t.Fatalf("license asked: %v", rec.all())
+		}
+	}
+	var registered map[string]any
+	for _, body := range rec.bodies {
+		if body["media"] != nil {
+			registered = body
+		}
+	}
+	if registered["key"] != keyHex {
+		t.Fatalf("registered key %v in %+v", registered["key"], registered)
+	}
+	if info, err := os.Stat(filepath.Join(dir, stateFileName)); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("state mode %v, %v", info.Mode(), err)
+	}
+}
+
 func TestResolveFairPlayUsesCatalogMasterAndCachesPositivePrepare(t *testing.T) {
 	rec := &captured{}
 	r, ts := testResolver(t, func(w http.ResponseWriter, req *http.Request) {
