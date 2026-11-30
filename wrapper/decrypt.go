@@ -389,6 +389,13 @@ func (c *templateCache) evict(key string) {
 	}
 }
 
+func (c *templateCache) clear() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = map[string]*templateEntry{}
+	c.lru.Init()
+}
+
 func (c *templateCache) get(ctx context.Context, key string, pinned, needed bool, load func(context.Context, <-chan struct{}) (SampleDecrypter, error)) (SampleDecrypter, error) {
 	c.mu.Lock()
 	entry, ok := c.entries[key]

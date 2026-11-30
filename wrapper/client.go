@@ -105,6 +105,7 @@ type Status struct {
 	LoginSupported bool          `json:"login_supported"`
 	Instances      []Instance    `json:"instances,omitempty"`
 	Capabilities   *Capabilities `json:"capabilities,omitempty"`
+	KeyEpoch       uint64        `json:"keyEpoch,omitempty"`
 	// Listed reports whether the wrapper sent an explicit instances array
 	// (wrapper-manager v2) as opposed to a bare wrapper-lite single account.
 	Listed bool   `json:"-"`
@@ -180,7 +181,8 @@ type Client struct {
 	tokenSupport atomic.Int32
 	// decryptMode caches whether the wrapper requires POST /decrypt-sample:
 	// 0 = unknown, 1 = /key templates supported, 2 = /decrypt-sample only.
-	decryptMode atomic.Int32
+	decryptMode  atomic.Int32
+	lastKeyEpoch atomic.Uint64
 
 	logins     loginBook
 	token      func() string
@@ -432,6 +434,7 @@ type statusBody struct {
 	Ready        *bool         `json:"ready"`
 	Instances    *[]Instance   `json:"instances"`
 	Capabilities *Capabilities `json:"capabilities"`
+	KeyEpoch     uint64        `json:"keyEpoch"`
 	Name         string        `json:"name"`
 }
 
@@ -452,6 +455,16 @@ func (c *Client) recordCapabilities(caps *Capabilities) {
 	c.decryptMode.Store(1)
 }
 
+func (c *Client) observeKeyEpoch(epoch uint64) {
+	if epoch == 0 {
+		return
+	}
+	prev := c.lastKeyEpoch.Swap(epoch)
+	if prev != 0 && prev != epoch && c.templates != nil {
+		c.templates.clear()
+	}
+}
+
 // Status queries GET /status and returns connectivity, regions, and account
 // instances (for wrapper-manager v2).
 func (c *Client) Status(ctx context.Context) (Status, error) {
@@ -460,6 +473,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 		return Status{}, err
 	}
 	c.recordCapabilities(body.Capabilities)
+	c.observeKeyEpoch(body.KeyEpoch)
 	status := Status{
 		Ready:          true,
 		LoggedIn:       len(body.Regions) > 0,
@@ -467,6 +481,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 		LoginSupported: body.ClientCount != nil,
 		Listed:         body.Instances != nil,
 		Capabilities:   body.Capabilities,
+		KeyEpoch:       body.KeyEpoch,
 		Name:           body.Name,
 	}
 	if body.Instances != nil {
