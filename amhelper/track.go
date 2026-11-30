@@ -1,6 +1,7 @@
 package amhelper
 
 import (
+	"bytes"
 	"container/list"
 	"context"
 	"encoding/json"
@@ -84,10 +85,34 @@ func trackCodecLabel(hlsCodec string) string {
 	}
 }
 
+const (
+	mediaPrefixBytes = 256 << 10
+	mediaPrefixTTL   = 5 * time.Minute
+	prefixesKept     = 8
+)
+
+type mediaPrefix struct {
+	data  []byte
+	total int64
+	etag  string
+	at    time.Time
+}
+
 // resolveTrack downloads the master and selected media playlists via
 // amcore-go/hls and probes the MP4 header for ISO 14496-12 loudness (tlou+alou)
-// via amcore-go/mp4.
-func resolveTrack(ctx context.Context, client *http.Client, masterURL, hlsCodec string, maxRate, maxBits int, tm *Timings) (Track, error) {
+// via amcore-go/mp4. When onKeys is non-nil it is called as soon as the media
+// playlist is parsed so key acquisition overlaps with the loudness probe. When
+// onPrefix is non-nil the probe reads up to mediaPrefixBytes and delivers the
+// byte-0 prefix for immediate stream startup.
+func resolveTrack(
+	ctx context.Context,
+	client *http.Client,
+	masterURL, hlsCodec string,
+	maxRate, maxBits int,
+	tm *Timings,
+	onKeys func([]string),
+	onPrefix func(mediaURL string, p mediaPrefix),
+) (Track, error) {
 	start := time.Now()
 	masterBody, err := getText(ctx, client, masterURL)
 	tm.Master = time.Since(start).Milliseconds()
@@ -117,6 +142,10 @@ func resolveTrack(ctx context.Context, client *http.Client, masterURL, hlsCodec 
 		return Track{}, err
 	}
 
+	if onKeys != nil && len(media.Keys) > 0 {
+		onKeys(media.Keys)
+	}
+
 	codecLabel := trackCodecLabel(hlsCodec)
 	tr := Track{
 		MediaURL:  media.MediaURI,
@@ -133,10 +162,14 @@ func resolveTrack(ctx context.Context, client *http.Client, masterURL, hlsCodec 
 
 	// Best-effort loudness header probe: never fail playback if header read fails.
 	start = time.Now()
-	tr.Loudness, err = fetchLoudness(ctx, client, media.MediaURI, media.HeadLen)
+	var prefix *mediaPrefix
+	tr.Loudness, prefix, err = fetchLoudness(ctx, client, media.MediaURI, media.HeadLen, onPrefix != nil)
 	tm.Head = time.Since(start).Milliseconds()
 	if err != nil && ctx.Err() == nil {
 		log.Printf("amhelper: loudness probe for %s: %v", best.Audio, err)
+	}
+	if prefix != nil && onPrefix != nil {
+		onPrefix(media.MediaURI, *prefix)
 	}
 	return tr, ctx.Err()
 }
@@ -158,29 +191,61 @@ func getText(ctx context.Context, client *http.Client, rawURL string) (string, e
 	return string(b), err
 }
 
-func fetchLoudness(ctx context.Context, client *http.Client, mediaURL string, headLen int) (*Loudness, error) {
+func fetchLoudness(ctx context.Context, client *http.Client, mediaURL string, headLen int, wantPrefix bool) (*Loudness, *mediaPrefix, error) {
 	if headLen <= 0 || headLen > ammp4.MaxHeaderBytes {
 		headLen = ammp4.MaxHeaderBytes
 	}
+	probeLen := headLen
+	if wantPrefix && probeLen < mediaPrefixBytes {
+		probeLen = mediaPrefixBytes
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, mediaURL, nil)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", headLen-1))
+	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", probeLen-1))
 	res, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusPartialContent && res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("media header: HTTP %d", res.StatusCode)
+		return nil, nil, fmt.Errorf("media header: HTTP %d", res.StatusCode)
 	}
-	head, err := ammp4.ReadHeader(io.LimitReader(res.Body, int64(headLen)))
+	raw, err := io.ReadAll(io.LimitReader(res.Body, int64(probeLen)))
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	head, err := ammp4.ReadHeader(bytes.NewReader(raw))
+	if err != nil {
+		return nil, nil, err
 	}
 	l, _ := ammp4.ReadLoudness(head)
-	return &l, nil
+
+	var prefix *mediaPrefix
+	if wantPrefix && len(raw) > 0 {
+		switch res.StatusCode {
+		case http.StatusPartialContent:
+			if start, end, total, ok := parseContentRange(res.Header.Get("Content-Range")); ok && start == 0 && int64(len(raw)) == end+1 {
+				prefix = &mediaPrefix{
+					data:  raw,
+					total: total,
+					etag:  res.Header.Get("ETag"),
+					at:    time.Now(),
+				}
+			}
+		case http.StatusOK:
+			if res.ContentLength > 0 && int64(len(raw)) == res.ContentLength {
+				prefix = &mediaPrefix{
+					data:  raw,
+					total: res.ContentLength,
+					etag:  res.Header.Get("ETag"),
+					at:    time.Now(),
+				}
+			}
+		}
+	}
+	return &l, prefix, nil
 }
 
 // trackStore persists resolved tracks in <dir>/tracks.json with debounced

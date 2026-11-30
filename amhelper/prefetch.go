@@ -1,6 +1,7 @@
 package amhelper
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -23,6 +24,28 @@ var (
 	prefetchWorkers         = 4       // concurrent chunk fetchers
 	prefetchWindow          = 6       // max in-flight + buffered chunks ahead of Read
 )
+
+// openSongMediaWithPrefix reuses an already-fetched byte-0 prefix (e.g. from
+// prepare's loudness probe) so streaming starts immediately from RAM while
+// background Range workers fetch the remainder in parallel.
+func openSongMediaWithPrefix(ctx context.Context, client *http.Client, mediaURL, id string, prefix *mediaPrefix) (io.ReadCloser, int, error) {
+	if prefix == nil || len(prefix.data) == 0 || prefix.total <= 0 {
+		return openSongMedia(ctx, client, mediaURL, id)
+	}
+	if int64(len(prefix.data)) >= prefix.total {
+		return io.NopCloser(bytes.NewReader(prefix.data)), http.StatusOK, nil
+	}
+	chunkSize := prefetchChunkSize
+	if chunkSize <= 0 {
+		chunkSize = 1 << 20
+	}
+	p := newParallelRangeBodyWithFirst(
+		ctx, client, mediaURL, id, prefix.etag,
+		io.NopCloser(bytes.NewReader(prefix.data)),
+		int64(len(prefix.data)), prefix.total, chunkSize, prefetchWorkers, prefetchWindow,
+	)
+	return p, http.StatusPartialContent, nil
+}
 
 // openSongMedia opens mediaURL for sequential streaming. It requests the first
 // chunk with HTTP Range so that servers supporting 206 Partial Content stream
@@ -129,7 +152,7 @@ type parallelRangeBody struct {
 	window    int
 
 	// Chunk 0 streams directly from first without extra buffering.
-	first     *resumingBody
+	first     io.ReadCloser
 	firstDone bool
 
 	// Active chunk slice being drained by Read (for chunks >= 1).
@@ -155,29 +178,53 @@ func newParallelRangeBody(
 	firstEndInclusive, total, chunkSize int64,
 	workers, window int,
 ) *parallelRangeBody {
+	ctx, cancel := context.WithCancel(parent)
+	first := newResumingRangeBody(ctx, client, mediaURL, id, firstRes, firstEndInclusive)
+	return newParallelRangeBodyLocked(ctx, cancel, client, mediaURL, id, firstRes.Header.Get("ETag"), first, firstEndInclusive+1, total, chunkSize, workers, window)
+}
+
+func newParallelRangeBodyWithFirst(
+	parent context.Context,
+	client *http.Client,
+	mediaURL, id, etag string,
+	first io.ReadCloser,
+	firstEnd, total, chunkSize int64,
+	workers, window int,
+) *parallelRangeBody {
+	ctx, cancel := context.WithCancel(parent)
+	return newParallelRangeBodyLocked(ctx, cancel, client, mediaURL, id, etag, first, firstEnd, total, chunkSize, workers, window)
+}
+
+func newParallelRangeBodyLocked(
+	ctx context.Context,
+	cancel context.CancelFunc,
+	client *http.Client,
+	mediaURL, id, etag string,
+	first io.ReadCloser,
+	firstEnd, total, chunkSize int64,
+	workers, window int,
+) *parallelRangeBody {
 	if workers < 1 {
 		workers = 1
 	}
 	if window < workers {
 		window = workers
 	}
-	firstEnd := firstEndInclusive + 1
 	rem := total - firstEnd
 	remChunks := int((rem + chunkSize - 1) / chunkSize)
 
-	ctx, cancel := context.WithCancel(parent)
 	p := &parallelRangeBody{
 		ctx:          ctx,
 		cancel:       cancel,
 		client:       client,
 		url:          mediaURL,
 		id:           id,
-		etag:         firstRes.Header.Get("ETag"),
+		etag:         etag,
 		firstEnd:     firstEnd,
 		total:        total,
 		chunkSize:    chunkSize,
 		window:       window,
-		first:        newResumingRangeBody(ctx, client, mediaURL, id, firstRes, firstEndInclusive),
+		first:        first,
 		nextChunk:    1,
 		consumeChunk: 1,
 		totalChunks:  1 + remChunks,

@@ -111,6 +111,7 @@ func Start(cfg Config) (*Server, error) {
 		covers:     newCovers(cfg.Covers, cdn.Transport),
 		uploads:    newUploads(ctx, cfg.Uploads, cdn),
 		tracks:     newLRU[cachedTrack](tracksKept),
+		prefixes:   newLRU[mediaPrefix](prefixesKept),
 		resolving:  map[string]*resolveCall{},
 		aac:        newLRU[aacSong](aacKept),
 		aacOpened:  map[string]*openedMedia{},
@@ -330,6 +331,7 @@ type server struct {
 
 	mu         sync.Mutex
 	tracks     *lru[cachedTrack]
+	prefixes   *lru[mediaPrefix]
 	resolving  map[string]*resolveCall
 	aac        *lru[aacSong]
 	aacOpened  map[string]*openedMedia
@@ -587,7 +589,7 @@ func (s *server) requestContext(r *http.Request, req trackRequest) context.Conte
 	return r.Context()
 }
 
-func (s *server) resolve(ctx context.Context, wb *wrapperBridge, req trackRequest, tm *Timings) (Track, error) {
+func (s *server) resolve(ctx context.Context, wb *wrapperBridge, req trackRequest, tm *Timings, warm bool) (Track, error) {
 	cacheKey := req.cacheKey()
 	s.mu.Lock()
 	if c, ok := s.tracks.get(cacheKey); ok && time.Since(c.at) < trackTTL {
@@ -607,7 +609,7 @@ func (s *server) resolve(ctx context.Context, wb *wrapperBridge, req trackReques
 			}
 			c, cancel := context.WithTimeout(base, time.Minute)
 			defer cancel()
-			call.t, call.err = s.find(c, wb, req, &call.tm)
+			call.t, call.err = s.find(c, wb, req, &call.tm, warm)
 			s.mu.Lock()
 			delete(s.resolving, cacheKey)
 			if call.err == nil {
@@ -636,12 +638,15 @@ func (s *server) allTracks() map[string]cachedTrack {
 
 func (s *server) forgetTrack(req trackRequest) {
 	s.mu.Lock()
+	if c, ok := s.tracks.get(req.cacheKey()); ok && c.t.MediaURL != "" {
+		s.prefixes.remove(c.t.MediaURL)
+	}
 	s.tracks.remove(req.cacheKey())
 	s.mu.Unlock()
 	s.trackStore.save(s.allTracks)
 }
 
-func (s *server) find(ctx context.Context, wb *wrapperBridge, req trackRequest, tm *Timings) (Track, error) {
+func (s *server) find(ctx context.Context, wb *wrapperBridge, req trackRequest, tm *Timings, warm bool) (Track, error) {
 	master, source := req.master, "catalog"
 	if req.device || master == "" {
 		start := time.Now()
@@ -658,7 +663,31 @@ func (s *server) find(ctx context.Context, wb *wrapperBridge, req trackRequest, 
 		}
 	}
 	tm.Source = source
-	return resolveTrack(ctx, s.cdn, master, req.hlsCodec, req.maxRate, req.maxBits, tm)
+	var onKeys func([]string)
+	var onPrefix func(string, mediaPrefix)
+	if warm {
+		if !wb.client.UsesDecryptSample(ctx) {
+			onKeys = func(uris []string) {
+				copied := append([]string(nil), uris...)
+				go func() {
+					base := s.base()
+					if req.ahead {
+						base = wrapper.WithPriority(base, aheadPriority)
+					}
+					c, cancel := context.WithTimeout(base, time.Minute)
+					defer cancel()
+					wb.noteAsked()
+					_, _ = fetchKeys(c, wb, req.id, copied)
+				}()
+			}
+		}
+		onPrefix = func(mediaURL string, p mediaPrefix) {
+			s.mu.Lock()
+			s.prefixes.put(mediaURL, p)
+			s.mu.Unlock()
+		}
+	}
+	return resolveTrack(ctx, s.cdn, master, req.hlsCodec, req.maxRate, req.maxBits, tm, onKeys, onPrefix)
 }
 
 func (s *server) findOnly(wb *wrapperBridge, w http.ResponseWriter, r *http.Request) {
@@ -668,7 +697,7 @@ func (s *server) findOnly(wb *wrapperBridge, w http.ResponseWriter, r *http.Requ
 		return
 	}
 	var tm Timings
-	t, err := s.resolve(s.requestContext(r, req), wb, req, &tm)
+	t, err := s.resolve(s.requestContext(r, req), wb, req, &tm, false)
 	if err != nil {
 		fail(w, err)
 		return
@@ -696,7 +725,7 @@ func (s *server) prepare(wb *wrapperBridge, w http.ResponseWriter, r *http.Reque
 			_, _ = wb.client.Key(c, wrapper.PrefetchAdamID, wrapper.PrefetchKeyURI)
 		}()
 	}
-	t, err := s.resolve(ctx, wb, req, &tm)
+	t, err := s.resolve(ctx, wb, req, &tm, true)
 	if err != nil {
 		fail(w, err)
 		return
@@ -750,7 +779,7 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 
 	for attempt := 0; ; attempt++ {
 		var tm Timings
-		t, err = s.resolve(ctx, wb, req, &tm)
+		t, err = s.resolve(ctx, wb, req, &tm, true)
 		if err != nil {
 			fail(w, err)
 			return
@@ -764,8 +793,17 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 			}
 		}
 		ready = time.Since(start)
+		var prefix *mediaPrefix
+		if attempt == 0 {
+			s.mu.Lock()
+			if p, ok := s.prefixes.get(t.MediaURL); ok && time.Since(p.at) < mediaPrefixTTL {
+				cp := p
+				prefix = &cp
+			}
+			s.mu.Unlock()
+		}
 		var status int
-		body, status, err = openSongMedia(ctx, s.cdn, t.MediaURL, id)
+		body, status, err = openSongMediaWithPrefix(ctx, s.cdn, t.MediaURL, id, prefix)
 		if err == nil {
 			break
 		}
