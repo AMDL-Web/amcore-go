@@ -677,6 +677,7 @@ func (h *Host) startLocal(ctx context.Context) error {
 			"-data-dir", accountsDir,
 		}
 		cmd = exec.Command(binPath, args...)
+		hideConsoleWindow(cmd)
 		cmd.Env = append(os.Environ(),
 			"API_KEY="+localKey,
 			"WRAPPER_MANAGER_GUEST=1",

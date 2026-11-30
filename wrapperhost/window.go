@@ -69,6 +69,7 @@ func openSignInURLInBrowser(ctx context.Context, address string) error {
 		cmd = exec.CommandContext(ctx, "open", address)
 	case "windows":
 		cmd = exec.CommandContext(ctx, "rundll32", "url.dll,FileProtocolHandler", address)
+		hideConsoleWindow(cmd)
 	default:
 		cmd = exec.CommandContext(ctx, "xdg-open", address)
 	}
