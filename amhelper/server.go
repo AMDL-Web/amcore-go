@@ -280,6 +280,9 @@ func (w *wrapperBridge) wake() bool {
 	go func() {
 		ctx, cancel := context.WithTimeout(w.ctx, 2*time.Minute)
 		defer cancel()
+		if w.client.UsesDecryptSample(ctx) {
+			return
+		}
 		u := w.baseURL + "/key?" + url.Values{"adamId": {wrapper.PrefetchAdamID}, "uri": {wrapper.PrefetchKeyURI}}.Encode()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
@@ -684,12 +687,15 @@ func (s *server) prepare(wb *wrapperBridge, w http.ResponseWriter, r *http.Reque
 	}
 	ctx := s.requestContext(r, req)
 	var tm Timings
-	// Warm the global prefetch key in parallel while resolving playlists; bound to s.base().
-	go func() {
-		c, cancel := context.WithTimeout(s.base(), time.Minute)
-		defer cancel()
-		_, _ = wb.client.Key(c, wrapper.PrefetchAdamID, wrapper.PrefetchKeyURI)
-	}()
+	useSampleAPI := wb.client.UsesDecryptSample(ctx)
+	if !useSampleAPI {
+		// Warm the global prefetch key in parallel while resolving playlists; bound to s.base().
+		go func() {
+			c, cancel := context.WithTimeout(s.base(), time.Minute)
+			defer cancel()
+			_, _ = wb.client.Key(c, wrapper.PrefetchAdamID, wrapper.PrefetchKeyURI)
+		}()
+	}
 	t, err := s.resolve(ctx, wb, req, &tm)
 	if err != nil {
 		fail(w, err)
@@ -697,9 +703,11 @@ func (s *server) prepare(wb *wrapperBridge, w http.ResponseWriter, r *http.Reque
 	}
 	start := time.Now()
 	wb.noteAsked()
-	if _, err := fetchKeys(ctx, wb, req.id, t.Keys); err != nil {
-		fail(w, err)
-		return
+	if !useSampleAPI {
+		if _, err := fetchKeys(ctx, wb, req.id, t.Keys); err != nil {
+			fail(w, err)
+			return
+		}
 	}
 	tm.Keys = time.Since(start).Milliseconds()
 	log.Printf("amhelper: prepare %s%s: %s (%s); m3u8 %dms, master %dms, media %dms, head %dms, keys %dms",
@@ -738,6 +746,7 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 	var keys []wrapper.SampleDecrypter
 	var ready time.Duration
 	var body io.ReadCloser
+	useSampleAPI := wb.client.UsesDecryptSample(ctx)
 
 	for attempt := 0; ; attempt++ {
 		var tm Timings
@@ -747,10 +756,12 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 			return
 		}
 		wb.noteAsked()
-		keys, err = fetchKeys(ctx, wb, id, t.Keys)
-		if err != nil {
-			fail(w, err)
-			return
+		if !useSampleAPI {
+			keys, err = fetchKeys(ctx, wb, id, t.Keys)
+			if err != nil {
+				fail(w, err)
+				return
+			}
 		}
 		ready = time.Since(start)
 		var status int
@@ -781,6 +792,24 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 		w,
 		func(desc int, fresh bool) (ammp4.SampleDecrypter, error) {
 			i := desc - 1
+			if useSampleAPI {
+				if i < 0 || i >= len(t.Keys) {
+					i = 0
+				}
+				if len(t.Keys) == 0 {
+					return nil, errors.New("amhelper: track has no key URIs")
+				}
+				keyURI := t.Keys[i]
+				return ammp4.SampleDecrypterFunc(func(sample []byte, _ ammp4.SampleEncryption) error {
+					wb.noteAsked()
+					plain, derr := wb.client.DecryptSample(ctx, id, keyURI, sample)
+					if derr != nil {
+						return derr
+					}
+					copy(sample, plain)
+					return nil
+				}), nil
+			}
 			if i < 0 || i >= len(keys) {
 				i = 0
 			}

@@ -3,6 +3,8 @@ package wrapper
 import (
 	"container/list"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -70,6 +72,16 @@ func (s *decryptSession) DecryptFragment(key string, samples [][]byte) ([][]byte
 	if key == "" {
 		return nil, errors.New("wrapper decrypt: fragment has no key URI")
 	}
+	if s.client.UsesDecryptSample(s.ctx) {
+		for _, sample := range samples {
+			plain, err := s.client.DecryptSample(s.ctx, s.adamID, key, sample)
+			if err != nil {
+				return nil, err
+			}
+			copy(sample, plain)
+		}
+		return samples, nil
+	}
 	dec, err := s.client.Key(s.ctx, s.adamID, key)
 	if err != nil {
 		return nil, err
@@ -79,6 +91,93 @@ func (s *decryptSession) DecryptFragment(key string, samples [][]byte) ([][]byte
 }
 
 func (s *decryptSession) Close() error { return nil }
+
+// UsesDecryptSample reports whether the wrapper advertises
+// capabilities.key=false and capabilities.decryptSample=true so callers should
+// use [Client.DecryptSample] instead of /key templates. Older wrappers without
+// a capabilities block default to /key templates (false).
+func (c *Client) UsesDecryptSample(ctx context.Context) bool {
+	switch c.decryptMode.Load() {
+	case 1:
+		return false
+	case 2:
+		return true
+	}
+	body, err := c.fetchStatus(ctx)
+	if err != nil {
+		return false
+	}
+	if body.Capabilities == nil {
+		// Only cache legacy /key mode once at least one account is ready; while
+		// booting, capabilities may not be populated yet.
+		if body.Ready == nil || *body.Ready {
+			c.decryptMode.CompareAndSwap(0, 1)
+		}
+		return false
+	}
+	c.recordCapabilities(body.Capabilities)
+	return c.decryptMode.Load() == 2
+}
+
+// DecryptSample sends one encrypted media sample to POST /decrypt-sample and
+// returns the decrypted sample bytes. Samples shorter than one 16-byte AES
+// block are returned unchanged without a network call.
+func (c *Client) DecryptSample(ctx context.Context, adamID, keyURI string, sample []byte) ([]byte, error) {
+	if len(sample) < 16 {
+		out := make([]byte, len(sample))
+		copy(out, sample)
+		return out, nil
+	}
+	if keyURI == PrefetchKeyURI {
+		adamID = PrefetchAdamID
+	}
+	reqBody := struct {
+		AdamID string `json:"adamId"`
+		URI    string `json:"uri"`
+		Sample string `json:"sample"`
+	}{
+		AdamID: adamID,
+		URI:    keyURI,
+		Sample: base64.StdEncoding.EncodeToString(sample),
+	}
+	for attempt := 0; ; attempt++ {
+		var plain []byte
+		err := c.withPlaybackPermits(ctx, "/decrypt-sample", []*semaphore{c.playbackLimit}, func() error {
+			data, err := c.call(ctx, http.MethodPost, "/decrypt-sample", nil, reqBody)
+			if err != nil {
+				return err
+			}
+			var resp struct {
+				Sample string `json:"sample"`
+			}
+			if err := json.Unmarshal(data, &resp); err != nil {
+				return fmt.Errorf("%w: wrapper /decrypt-sample data: %v", ErrWrapperResponse, err)
+			}
+			dec, err := base64.StdEncoding.DecodeString(resp.Sample)
+			if err != nil {
+				return fmt.Errorf("%w: wrapper /decrypt-sample base64: %v", ErrWrapperResponse, err)
+			}
+			if len(dec) != len(sample) {
+				return fmt.Errorf("%w: wrapper /decrypt-sample returned %d bytes, want %d", ErrWrapperResponse, len(dec), len(sample))
+			}
+			plain = dec
+			return nil
+		})
+		if err == nil {
+			return plain, nil
+		}
+		if attempt == len(c.retryDelays) || !keyRetryable(err) || ctx.Err() != nil {
+			return nil, fmt.Errorf("decrypt sample for %s (attempt %d): %w", keyURI, attempt+1, err)
+		}
+		timer := time.NewTimer(c.retryDelays[attempt])
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, fmt.Errorf("decrypt sample for %s (attempt %d): %w", keyURI, attempt+1, err)
+		case <-timer.C:
+		}
+	}
+}
 
 // Key returns keyURI's [SampleDecrypter], serving from the in-memory LRU cache,
 // then the optional persistent [TemplateStore], or fetching via GET /key with

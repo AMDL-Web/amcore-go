@@ -150,6 +150,7 @@ type Host struct {
 
 	localCmd      *exec.Cmd
 	localStdin    io.WriteCloser
+	localBackend  string
 	localURL      string
 	localKey      string
 	localDone     chan struct{}
@@ -312,12 +313,21 @@ func (h *Host) Mode() string {
 	return h.resolvedModeLocked()
 }
 
-// LocalSupported reports whether local amdl-vz virtualization is available on
-// this machine and the required runner and guest runtime artifacts are present.
+// LocalSupported reports whether a local wrapper backend (native runtime or
+// macOS arm64 amdl-vz virtualization) is available with its required artifacts.
 func (h *Host) LocalSupported() bool {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return h.localArtifactsPresentLocked()
+}
+
+// LocalBackend reports which local wrapper backend is available: "native",
+// "vz", or "" when none is installed.
+func (h *Host) LocalBackend() string {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	kind, _, _, _ := h.localBackendLocked()
+	return kind
 }
 
 func firstEnv(names ...string) string {
@@ -384,12 +394,84 @@ func (h *Host) localPathsLocked() (vzBin, kernelPath, initrdPath string) {
 	return vzBin, kernelPath, initrdPath
 }
 
-func (h *Host) localArtifactsPresentLocked() bool {
-	if localGOOS != "darwin" || localGOARCH != "arm64" {
-		return false
+func nativeExeNames(base string) []string {
+	if localGOOS == "windows" {
+		return []string{base + ".exe", base}
 	}
-	vzBin, kernelPath, initrdPath := h.localPathsLocked()
-	return vzBin != "" && kernelPath != "" && initrdPath != "" && isExecutableFile(vzBin)
+	return []string{base}
+}
+
+// localNativePathsLocked resolves the native wrapper-manager binary and
+// native-lite runtime directory. Works across macOS, Linux, and Windows.
+func (h *Host) localNativePathsLocked() (managerBin, runtimeDir string) {
+	if envBin := firstEnv("WRAPPERHOST_NATIVE_MANAGER", "AMHELPER_NATIVE_MANAGER"); envBin != "" {
+		managerBin = envBin
+	}
+	runtimeDirs := []string{}
+	if envRT := firstEnv("WRAPPERHOST_NATIVE_RUNTIME", "AMHELPER_NATIVE_RUNTIME"); envRT != "" {
+		runtimeDirs = append(runtimeDirs, envRT)
+	}
+	managerNames := nativeExeNames("wrapper-manager")
+	serverNames := nativeExeNames("native-lite-server")
+	for _, root := range h.artifactRootsLocked() {
+		if managerBin == "" {
+			for _, name := range managerNames {
+				for _, cand := range []string{filepath.Join(root, "bin", name), filepath.Join(root, name)} {
+					if isExecutableFile(cand) {
+						managerBin = cand
+						break
+					}
+				}
+				if managerBin != "" {
+					break
+				}
+			}
+		}
+		runtimeDirs = append(runtimeDirs,
+			filepath.Join(root, "native-runtime"),
+			filepath.Join(root, "native-lite"),
+			root,
+		)
+	}
+	for _, rt := range runtimeDirs {
+		for _, name := range serverNames {
+			if isExecutableFile(filepath.Join(rt, name)) {
+				runtimeDir = rt
+				break
+			}
+		}
+		if runtimeDir != "" {
+			break
+		}
+	}
+	if managerBin == "" || runtimeDir == "" || !isExecutableFile(managerBin) {
+		return "", ""
+	}
+	return managerBin, runtimeDir
+}
+
+// localBackendLocked selects the local backend according to
+// WRAPPERHOST_LOCAL_BACKEND ("auto" prefers native and falls back to vz on
+// darwin/arm64; "native" and "vz" force one backend).
+func (h *Host) localBackendLocked() (kind, bin, arg1, arg2 string) {
+	pref := strings.ToLower(strings.TrimSpace(os.Getenv("WRAPPERHOST_LOCAL_BACKEND")))
+	if pref != "vz" {
+		if mgr, rt := h.localNativePathsLocked(); mgr != "" && rt != "" {
+			return "native", mgr, rt, ""
+		}
+	}
+	if pref != "native" && localGOOS == "darwin" && localGOARCH == "arm64" {
+		vzBin, kernelPath, initrdPath := h.localPathsLocked()
+		if vzBin != "" && kernelPath != "" && initrdPath != "" && isExecutableFile(vzBin) {
+			return "vz", vzBin, kernelPath, initrdPath
+		}
+	}
+	return "", "", "", ""
+}
+
+func (h *Host) localArtifactsPresentLocked() bool {
+	kind, _, _, _ := h.localBackendLocked()
+	return kind != ""
 }
 
 func isRegularFile(path string) bool {
@@ -399,7 +481,13 @@ func isRegularFile(path string) bool {
 
 func isExecutableFile(path string) bool {
 	st, err := os.Stat(path)
-	return err == nil && st.Mode().IsRegular() && (st.Mode()&0o111) != 0
+	if err != nil || !st.Mode().IsRegular() {
+		return false
+	}
+	if localGOOS == "windows" {
+		return true
+	}
+	return (st.Mode() & 0o111) != 0
 }
 
 // AmhelperBase ensures the embedded amhelper server is running and returns its
@@ -553,10 +641,10 @@ func (h *Host) startLocal(ctx context.Context) error {
 		return nil
 	}
 	epoch := h.localEpoch
-	vzBin, kernelPath, initrdPath := h.localPathsLocked()
-	if vzBin == "" || kernelPath == "" || initrdPath == "" {
+	kind, binPath, arg1, arg2 := h.localBackendLocked()
+	if kind == "" {
 		h.mu.Unlock()
-		return &Error{Code: "unsupported", Message: "local amdl-vz binary or vz-runtime artifacts not found"}
+		return &Error{Code: "unsupported", Message: "local wrapper runtime artifacts not found"}
 	}
 	accountsDir := filepath.Join(h.cfg.DataDir, "wrapper-accounts")
 	if h.cfg.DataDir == "" {
@@ -577,25 +665,45 @@ func (h *Host) startLocal(ctx context.Context) error {
 	}
 	localKey := base64.RawURLEncoding.EncodeToString(keyRaw[:])
 
-	args := []string{
-		"-kernel", kernelPath,
-		"-initrd", initrdPath,
-		"-accounts-dir", accountsDir,
-		"-host-port", strconv.Itoa(port),
-		"-guest-port", strconv.Itoa(localGuestPort),
-		"-rosetta",
+	var cmd *exec.Cmd
+	var stdin io.WriteCloser
+	switch kind {
+	case "native":
+		args := []string{
+			"-host", "127.0.0.1",
+			"-port", strconv.Itoa(port),
+			"-launcher", "native",
+			"-native-runtime", arg1,
+			"-data-dir", accountsDir,
+		}
+		cmd = exec.Command(binPath, args...)
+		cmd.Env = append(os.Environ(),
+			"API_KEY="+localKey,
+			"WRAPPER_MANAGER_GUEST=1",
+		)
+	default: // "vz"
+		args := []string{
+			"-kernel", arg1,
+			"-initrd", arg2,
+			"-accounts-dir", accountsDir,
+			"-host-port", strconv.Itoa(port),
+			"-guest-port", strconv.Itoa(localGuestPort),
+			"-rosetta",
+		}
+		cmd = exec.Command(binPath, args...)
+		cmd.Env = append(os.Environ(), "AMDL_VZ_API_KEY="+localKey)
+		stdin, err = cmd.StdinPipe()
+		if err != nil {
+			return fmt.Errorf("amdl-vz stdin pipe: %w", err)
+		}
 	}
-	cmd := exec.Command(vzBin, args...)
-	cmd.Env = append(os.Environ(), "AMDL_VZ_API_KEY="+localKey)
 	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
-	stdin, err := cmd.StdinPipe()
-	if err != nil {
-		return fmt.Errorf("amdl-vz stdin pipe: %w", err)
-	}
 	if err := cmd.Start(); err != nil {
-		_ = stdin.Close()
-		return fmt.Errorf("start amdl-vz: %w", err)
+		if stdin != nil {
+			_ = stdin.Close()
+		}
+		return fmt.Errorf("start local %s wrapper: %w", kind, err)
 	}
 
 	done := make(chan struct{})
@@ -607,6 +715,7 @@ func (h *Host) startLocal(ctx context.Context) error {
 		if h.localCmd == cmd {
 			h.localCmd = nil
 			h.localStdin = nil
+			h.localBackend = ""
 			h.localURL = ""
 			h.localKey = ""
 			h.localDone = nil
@@ -622,9 +731,11 @@ func (h *Host) startLocal(ctx context.Context) error {
 	for !ready {
 		select {
 		case <-done:
-			return errors.New("amdl-vz exited before becoming ready")
+			return fmt.Errorf("local %s wrapper exited before becoming ready", kind)
 		case <-waitCtx.Done():
-			_ = stdin.Close()
+			if stdin != nil {
+				_ = stdin.Close()
+			}
 			if cmd.Process != nil {
 				_ = cmd.Process.Kill()
 			}
@@ -645,7 +756,9 @@ func (h *Host) startLocal(ctx context.Context) error {
 	h.mu.Lock()
 	if h.closed || h.localEpoch != epoch || h.resolvedModeLocked() != "local" {
 		h.mu.Unlock()
-		_ = stdin.Close()
+		if stdin != nil {
+			_ = stdin.Close()
+		}
 		if cmd.Process != nil {
 			_ = cmd.Process.Kill()
 		}
@@ -653,6 +766,7 @@ func (h *Host) startLocal(ctx context.Context) error {
 	}
 	h.localCmd = cmd
 	h.localStdin = stdin
+	h.localBackend = kind
 	h.localURL = baseURL
 	h.localKey = localKey
 	h.localDone = done
@@ -706,9 +820,10 @@ func (h *Host) resetIdleTimerLocked() {
 	h.idleTimer = time.AfterFunc(d, func() {
 		h.mu.Lock()
 		busy := h.busyCount > 0 || h.localCmd == nil
+		backend := h.localBackend
 		h.mu.Unlock()
 		if !busy {
-			log.Print("local amdl-vz idle; shutting down")
+			log.Printf("local %s wrapper idle; shutting down", backend)
 			h.stopLocal()
 		}
 	})
@@ -732,6 +847,7 @@ func (h *Host) stopLocal() {
 	}
 	h.localCmd = nil
 	h.localStdin = nil
+	h.localBackend = ""
 	h.localURL = ""
 	h.localKey = ""
 	h.localDone = nil

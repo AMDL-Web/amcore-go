@@ -91,13 +91,20 @@ type LoginResult struct {
 	LoginID string `json:"login_id,omitempty"`
 }
 
+// Capabilities reports which FairPlay decryption routes the wrapper supports.
+type Capabilities struct {
+	Key           bool `json:"key"`
+	DecryptSample bool `json:"decryptSample"`
+}
+
 // Status describes the wrapper state returned by GET /status.
 type Status struct {
-	Ready          bool       `json:"ready"`
-	LoggedIn       bool       `json:"logged_in"`
-	Regions        []string   `json:"regions"`
-	LoginSupported bool       `json:"login_supported"`
-	Instances      []Instance `json:"instances,omitempty"`
+	Ready          bool          `json:"ready"`
+	LoggedIn       bool          `json:"logged_in"`
+	Regions        []string      `json:"regions"`
+	LoginSupported bool          `json:"login_supported"`
+	Instances      []Instance    `json:"instances,omitempty"`
+	Capabilities   *Capabilities `json:"capabilities,omitempty"`
 	// Listed reports whether the wrapper sent an explicit instances array
 	// (wrapper-manager v2) as opposed to a bare wrapper-lite single account.
 	Listed bool   `json:"-"`
@@ -106,11 +113,12 @@ type Status struct {
 
 // Instance is one account entry reported by wrapper-manager's GET /status.
 type Instance struct {
-	ID       string `json:"id"`
-	Region   string `json:"region"`
-	Name     string `json:"name"`
-	Ready    bool   `json:"ready"`
-	Degraded bool   `json:"degraded,omitempty"`
+	ID           string        `json:"id"`
+	Region       string        `json:"region"`
+	Name         string        `json:"name"`
+	Ready        bool          `json:"ready"`
+	Degraded     bool          `json:"degraded,omitempty"`
+	Capabilities *Capabilities `json:"capabilities,omitempty"`
 }
 
 // CheckResult is the result of wrapper-manager's POST /check health probe.
@@ -170,6 +178,9 @@ type Client struct {
 	retryDelays  []time.Duration
 	cacheSize    int
 	tokenSupport atomic.Int32
+	// decryptMode caches whether the wrapper requires POST /decrypt-sample:
+	// 0 = unknown, 1 = /key templates supported, 2 = /decrypt-sample only.
+	decryptMode atomic.Int32
 
 	logins     loginBook
 	token      func() string
@@ -416,17 +427,29 @@ func (c *Client) withPermit(ctx context.Context, limit *semaphore, run func() er
 }
 
 type statusBody struct {
-	Regions     []string    `json:"regions"`
-	ClientCount *int        `json:"clientCount"`
-	Ready       *bool       `json:"ready"`
-	Instances   *[]Instance `json:"instances"`
-	Name        string      `json:"name"`
+	Regions      []string      `json:"regions"`
+	ClientCount  *int          `json:"clientCount"`
+	Ready        *bool         `json:"ready"`
+	Instances    *[]Instance   `json:"instances"`
+	Capabilities *Capabilities `json:"capabilities"`
+	Name         string        `json:"name"`
 }
 
 func (c *Client) fetchStatus(ctx context.Context) (statusBody, error) {
 	var body statusBody
 	err := c.get(ctx, "/status", nil, &body)
 	return body, err
+}
+
+func (c *Client) recordCapabilities(caps *Capabilities) {
+	if caps == nil {
+		return
+	}
+	if !caps.Key && caps.DecryptSample {
+		c.decryptMode.Store(2)
+		return
+	}
+	c.decryptMode.Store(1)
 }
 
 // Status queries GET /status and returns connectivity, regions, and account
@@ -436,12 +459,14 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
+	c.recordCapabilities(body.Capabilities)
 	status := Status{
 		Ready:          true,
 		LoggedIn:       len(body.Regions) > 0,
 		Regions:        nonNil(body.Regions),
 		LoginSupported: body.ClientCount != nil,
 		Listed:         body.Instances != nil,
+		Capabilities:   body.Capabilities,
 		Name:           body.Name,
 	}
 	if body.Instances != nil {
