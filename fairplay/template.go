@@ -35,6 +35,10 @@ type Template struct {
 	ctx    ctxTable
 	stInit state
 	r1     r1Entry
+	// arm64 is set for a template captured from the arm64 runtime, whose frame
+	// layout cannot be expressed as an x86 template; its rounds are lifted in
+	// arm64rounds.go and its state is described by arm64.go.
+	arm64 *arm64Template
 }
 
 // stSlots are the kdContext offsets the state field carries, copied from
@@ -69,6 +73,19 @@ var stSlots = [...]uint16{
 // ctx, state, rcx, rax, rdx, r9, rbp) into an immutable template. As in
 // Temari, ctx and state are required and a missing register reads as zero.
 func ParseTemplate(body []byte) (*Template, error) {
+	var arch struct {
+		Arch string `json:"arch"`
+	}
+	if err := json.Unmarshal(body, &arch); err != nil {
+		return nil, fmt.Errorf("parse key template: %w", err)
+	}
+	if arch.Arch == "arm64" {
+		t, err := parseArm64Template(body)
+		if err != nil {
+			return nil, err
+		}
+		return &Template{arm64: t}, nil
+	}
 	var raw struct {
 		Ctx   *string `json:"ctx"`
 		State *string `json:"state"`

@@ -4,6 +4,10 @@ package fairplay
 // through the white-box rounds with the CBC chain, a shorter tail is left as
 // is. Safe for concurrent use; each call starts from the template state.
 func (t *Template) DecryptSample(sample []byte) {
+	if t.arm64 != nil {
+		t.decryptSampleArm64(sample)
+		return
+	}
 	n := len(sample) / 16
 	if n == 0 {
 		return
