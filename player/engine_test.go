@@ -307,6 +307,75 @@ func TestEnginePrefetchSlot(t *testing.T) {
 	}
 }
 
+// Prefetch must keep its download context alive after prepare returns so that
+// a progressive stream finishes downloading instead of cutting off after the
+// first MP4 fragment. Closing the claimed handle releases the context.
+func TestEnginePrefetchKeepsDownloadAliveAfterPrepare(t *testing.T) {
+	b, err := os.ReadFile("testdata/seek-aac-frag.m4a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	split := min(len(b)/4, 16<<10)
+	if split < 2048 {
+		split = len(b) / 2
+	}
+	releaseRest := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "audio/mp4")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(b[:split])
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		select {
+		case <-releaseRest:
+		case <-r.Context().Done():
+			return
+		}
+		_, _ = w.Write(b[split:])
+	}))
+	defer srv.Close()
+
+	cache := NewCache(t.TempDir(), 32<<20)
+	e := NewEngine(Events{}, WithCache(cache))
+	defer e.Close()
+	e.SetVolume(0)
+
+	var prefetchedCtx context.Context
+	done := e.Prefetch(context.Background(), "slow", func(ctx context.Context) (*TrackHandle, error) {
+		prefetchedCtx = ctx
+		return e.OpenTrack(ctx, TrackRequest{
+			Key: "slow", TrackID: "song", CacheID: "song", Quality: "high",
+			URL:  srv.URL + "/song.m4a",
+			Info: &StreamInfo{Type: "m4a", Quality: "high"},
+		})
+	})
+	if err := <-done; err != nil {
+		t.Fatalf("prefetch failed: %v", err)
+	}
+	if prefetchedCtx.Err() != nil {
+		t.Fatalf("prefetch context was canceled as soon as prepare returned: %v", prefetchedCtx.Err())
+	}
+
+	// Only release the rest of the stream after Prefetch's goroutine has exited.
+	close(releaseRest)
+
+	h := e.ClaimAhead(context.Background(), "slow")
+	if h == nil {
+		t.Fatal("ClaimAhead returned nil")
+	}
+	waitFor(t, "prefetched download to finish completely", 2*time.Second, func() bool {
+		return h.Download.Progress() == 1
+	})
+	if !cache.Has("song", "high") {
+		t.Fatal("prefetched song was not kept in cache after finishing download")
+	}
+	h.Close()
+	if prefetchedCtx.Err() == nil {
+		t.Fatal("closing the claimed TrackHandle did not release its prefetch context")
+	}
+}
+
 // Where a pause can't be heard at once, playback fades out before the output
 // pauses; playing again fades it back in.
 func TestEnginePauseFadesOutAndResumeFadesIn(t *testing.T) {

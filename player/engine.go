@@ -100,6 +100,7 @@ type TrackHandle struct {
 	// own for Sound Check, as an album played in order does.
 	AlbumLoudness bool
 
+	cancel    context.CancelFunc
 	done      chan struct{}
 	closeOnce sync.Once
 }
@@ -115,6 +116,9 @@ func (h *TrackHandle) Close() {
 		}
 		if h.Download != nil {
 			h.Download.Close()
+		}
+		if h.cancel != nil {
+			h.cancel()
 		}
 		if h.done != nil {
 			close(h.done)
@@ -466,7 +470,6 @@ func (e *Engine) Prefetch(parent context.Context, key string, prepare func(conte
 	slot := &aheadSlot{key: key, done: make(chan struct{}), cancel: cancel}
 	dropAheadSlot(e.replaceAhead(slot))
 	go func() {
-		defer cancel()
 		h, err := prepare(ctx)
 		if err == nil && h == nil {
 			err = errors.New("player: prefetch prepared no track")
@@ -477,8 +480,9 @@ func (e *Engine) Prefetch(parent context.Context, key string, prepare func(conte
 		e.mu.Lock()
 		current := e.ahead == slot && !slot.complete
 		if current && err == nil {
-			slot.handle = h
 			h.Key = key
+			h.cancel = cancel
+			slot.handle = h
 		}
 		if current && err != nil {
 			// A failed prefetch doesn't occupy the slot: the track is asked
@@ -490,6 +494,7 @@ func (e *Engine) Prefetch(parent context.Context, key string, prepare func(conte
 		}
 		e.mu.Unlock()
 		if !current || err != nil {
+			cancel()
 			if h != nil {
 				h.Close()
 			}
