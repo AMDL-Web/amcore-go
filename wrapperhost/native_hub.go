@@ -66,6 +66,7 @@ type NativeHubConfig struct {
 	Log io.Writer
 	// OnEpochChange is called when a managed account restarts, rotates its
 	// keyEpoch, or is removed so callers can invalidate cached FairPlay templates.
+	// Callbacks run synchronously and must not call Close().
 	OnEpochChange func()
 	// CatalogClient overrides the HTTP client used for multi-region storefront
 	// probing. Defaults to a 30-second timeout client.
@@ -167,20 +168,41 @@ type nativeHubLogin struct {
 	stagingDir string
 	finalDir   string
 
-	auth    *nativeAuthSession
-	done    chan struct{}
-	settled chan struct{}
+	done      chan struct{}
+	settled   chan struct{}
+	aborted   chan struct{}
+	abortOnce sync.Once
 
 	mu        sync.Mutex
+	auth      *nativeAuthSession
 	answered  bool
 	verifying bool
 	reply     hubReply
 }
 
+func (l *nativeHubLogin) attachAuth(auth *nativeAuthSession) bool {
+	l.mu.Lock()
+	l.auth = auth
+	aborted := isClosedCh(l.aborted)
+	l.mu.Unlock()
+	if aborted {
+		auth.Abort()
+		return false
+	}
+	return true
+}
+
+func (l *nativeHubLogin) getAuth() *nativeAuthSession {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.auth
+}
+
 // isParkedForCode reports whether l is waiting at the 2FA prompt with no
 // verification attempt in flight so a fresh login can safely replace it.
 func (l *nativeHubLogin) isParkedForCode() bool {
-	if l.auth == nil || !isClosedCh(l.auth.Prompted()) || isClosedCh(l.done) || l.auth.Aborted() || isClosedCh(l.settled) {
+	auth := l.getAuth()
+	if auth == nil || !isClosedCh(auth.Prompted()) || isClosedCh(l.done) || isClosedCh(l.aborted) || auth.Aborted() || isClosedCh(l.settled) {
 		return false
 	}
 	l.mu.Lock()
@@ -189,9 +211,13 @@ func (l *nativeHubLogin) isParkedForCode() bool {
 }
 
 func (l *nativeHubLogin) abort() {
-	if l.auth != nil {
-		l.auth.Abort()
-	}
+	l.abortOnce.Do(func() {
+		close(l.aborted)
+		auth := l.getAuth()
+		if auth != nil {
+			auth.Abort()
+		}
+	})
 }
 
 func (l *nativeHubLogin) waitSettled(d time.Duration) {
@@ -234,9 +260,20 @@ type NativeHub struct {
 	regMu    sync.Mutex
 	accounts []*nativeHubAccount
 	logins   map[string]*nativeHubLogin
+	removing map[string]chan struct{}
 	pending  map[string]bool
+	hubEpoch uint64
 	ready    bool
 	stopping bool
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "" || h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // StartNativeHub validates cfg, binds its loopback listener, starts supervising
@@ -248,22 +285,41 @@ func StartNativeHub(cfg NativeHubConfig) (*NativeHub, error) {
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return nil, errors.New("missing DataDir")
 	}
+	runtimeDir, err := filepath.Abs(strings.TrimSpace(cfg.RuntimeDir))
+	if err != nil {
+		return nil, fmt.Errorf("resolve RuntimeDir: %w", err)
+	}
+	dataDir, err := filepath.Abs(strings.TrimSpace(cfg.DataDir))
+	if err != nil {
+		return nil, fmt.Errorf("resolve DataDir: %w", err)
+	}
 	serverBin := strings.TrimSpace(cfg.ServerBin)
 	if serverBin == "" {
-		serverBin = filepath.Join(cfg.RuntimeDir, nativeServerBinary(runtime.GOOS))
+		serverBin = filepath.Join(runtimeDir, nativeServerBinary(runtime.GOOS))
+	} else {
+		serverBin, err = filepath.Abs(serverBin)
+		if err != nil {
+			return nil, fmt.Errorf("resolve ServerBin: %w", err)
+		}
 	}
 	if !isRegularFile(serverBin) {
 		return nil, fmt.Errorf("missing native-lite server binary at %s", serverBin)
-	}
-	instancesDir := filepath.Join(cfg.DataDir, "instances")
-	if err := os.MkdirAll(instancesDir, 0o700); err != nil {
-		return nil, err
 	}
 
 	bindHost := strings.TrimSpace(cfg.Host)
 	if bindHost == "" {
 		bindHost = "127.0.0.1"
 	}
+	apiKey := strings.TrimSpace(cfg.APIKey)
+	if !isLoopbackHost(bindHost) && apiKey == "" {
+		return nil, fmt.Errorf("refusing to bind non-loopback address %q without APIKey", bindHost)
+	}
+
+	instancesDir := filepath.Join(dataDir, "instances")
+	if err := os.MkdirAll(instancesDir, 0o700); err != nil {
+		return nil, err
+	}
+
 	ln, err := net.Listen("tcp", net.JoinHostPort(bindHost, strconv.Itoa(cfg.Port)))
 	if err != nil {
 		return nil, fmt.Errorf("listen on %s:%d: %w", bindHost, cfg.Port, err)
@@ -314,14 +370,14 @@ func StartNativeHub(cfg NativeHubConfig) (*NativeHub, error) {
 	}
 
 	h := &NativeHub{
-		runtimeDir:     cfg.RuntimeDir,
+		runtimeDir:     runtimeDir,
 		serverBin:      serverBin,
-		dataDir:        cfg.DataDir,
+		dataDir:        dataDir,
 		instancesDir:   instancesDir,
-		registryPath:   filepath.Join(cfg.DataDir, "instances.json"),
+		registryPath:   filepath.Join(dataDir, "instances.json"),
 		host:           bindHost,
 		port:           actualPort,
-		apiKey:         strings.TrimSpace(cfg.APIKey),
+		apiKey:         apiKey,
 		maxAccounts:    maxAccounts,
 		proxy:          strings.TrimSpace(cfg.Proxy),
 		log:            logWriter,
@@ -338,7 +394,9 @@ func StartNativeHub(cfg NativeHubConfig) (*NativeHub, error) {
 		ln:             ln,
 		done:           make(chan struct{}),
 		logins:         map[string]*nativeHubLogin{},
+		removing:       map[string]chan struct{}{},
 		pending:        map[string]bool{},
+		hubEpoch:       1,
 	}
 
 	mux := http.NewServeMux()
@@ -587,7 +645,6 @@ func (h *NativeHub) superviseAccount(a *nativeHubAccount) {
 			continue
 		}
 
-		backoff = h.restartMin
 		var notifyStale bool
 		h.mu.Lock()
 		prevPub := a.pubEpoch
@@ -600,6 +657,7 @@ func (h *NativeHub) superviseAccount(a *nativeHubAccount) {
 		a.lastChildEp = childEp
 		a.pubEpoch = a.epochBase + childEp
 		if prevPub != 0 && a.pubEpoch != prevPub {
+			h.hubEpoch++
 			notifyStale = true
 		}
 		a.port = port
@@ -674,6 +732,7 @@ func (h *NativeHub) observeChildEpoch(a *nativeHubAccount, childEp uint64) {
 	if childEp != a.lastChildEp {
 		a.lastChildEp = childEp
 		a.pubEpoch = a.epochBase + childEp
+		h.hubEpoch++
 		notify = true
 	}
 	h.mu.Unlock()
@@ -812,12 +871,14 @@ func (h *NativeHub) handleStatus(w http.ResponseWriter, r *http.Request) {
 	regions, instances := h.snapshotInstancesLocked()
 	ready := h.ready
 	clientCount := len(h.accounts)
+	hubEpoch := h.hubEpoch
 	h.mu.Unlock()
 
 	hubSuccess(map[string]any{
 		"regions":     regions,
 		"clientCount": clientCount,
 		"ready":       ready,
+		"keyEpoch":    hubEpoch,
 		"instances":   instances,
 	}).write(w)
 }
@@ -867,7 +928,7 @@ func (h *NativeHub) handleToken(w http.ResponseWriter, r *http.Request) {
 		hubFailure(http.StatusServiceUnavailable, "no matching logged-in account").writeStatus(w, http.StatusServiceUnavailable)
 		return
 	}
-	reply, err := h.callChild(chosen, chosen.tokenSlots, http.MethodGet, "/token", "", nil)
+	reply, err := h.callChild(r.Context(), chosen, chosen.tokenSlots, http.MethodGet, "/token", "", nil)
 	if err != nil {
 		hubFailure(http.StatusServiceUnavailable, err.Error()).writeStatus(w, http.StatusServiceUnavailable)
 		return
@@ -925,66 +986,79 @@ func (h *NativeHub) handleLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.mu.Lock()
-	if h.stopping {
-		h.mu.Unlock()
-		hubFailure(http.StatusServiceUnavailable, "wrapper hub is stopping").write(w)
-		return
-	}
-	if prev, pending := h.logins[id]; pending {
-		if !prev.isParkedForCode() {
-			h.mu.Unlock()
-			hubFailure(http.StatusConflict, "login already pending for this account").write(w)
-			return
-		}
-		delete(h.logins, id)
-		h.mu.Unlock()
-		prev.abort()
-		prev.waitSettled(nativeCancelWait)
+	var l *nativeHubLogin
+	stagingDir := filepath.Join(h.instancesDir, id+".login")
+	finalDir := filepath.Join(h.instancesDir, id)
+	for {
 		h.mu.Lock()
 		if h.stopping {
 			h.mu.Unlock()
 			hubFailure(http.StatusServiceUnavailable, "wrapper hub is stopping").write(w)
 			return
 		}
-		if _, pending := h.logins[id]; pending {
+		if waitCh := h.removing[id]; waitCh != nil {
 			h.mu.Unlock()
-			hubFailure(http.StatusConflict, "login already pending for this account").write(w)
+			select {
+			case <-waitCh:
+				continue
+			case <-r.Context().Done():
+				hubFailure(http.StatusRequestTimeout, "login canceled").write(w)
+				return
+			}
+		}
+		if prev, pending := h.logins[id]; pending {
+			if !prev.isParkedForCode() {
+				h.mu.Unlock()
+				hubFailure(http.StatusConflict, "login already pending for this account").write(w)
+				return
+			}
+			delete(h.logins, id)
+			h.mu.Unlock()
+			prev.abort()
+			prev.waitSettled(nativeCancelWait)
+			continue
+		}
+		existing := false
+		for _, a := range h.accounts {
+			if a.id == id {
+				existing = true
+				break
+			}
+		}
+		if !existing && len(h.accounts)+len(h.logins) >= h.maxAccounts {
+			h.mu.Unlock()
+			hubFailure(http.StatusConflict, fmt.Sprintf("account limit reached (%d)", h.maxAccounts)).write(w)
 			return
 		}
-	}
-	existing := false
-	for _, a := range h.accounts {
-		if a.id == id {
-			existing = true
-			break
+
+		_ = os.RemoveAll(stagingDir)
+		if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+			h.mu.Unlock()
+			hubFailure(http.StatusInternalServerError, fmt.Sprintf("prepare login dir: %v", err)).write(w)
+			return
 		}
-	}
-	if !existing && len(h.accounts)+len(h.logins) >= h.maxAccounts {
+
+		l = &nativeHubLogin{
+			id:         id,
+			username:   req.Username,
+			stagingDir: stagingDir,
+			finalDir:   finalDir,
+			done:       make(chan struct{}),
+			settled:    make(chan struct{}),
+			aborted:    make(chan struct{}),
+		}
+		h.logins[id] = l
 		h.mu.Unlock()
-		hubFailure(http.StatusConflict, fmt.Sprintf("account limit reached (%d)", h.maxAccounts)).write(w)
-		return
+		break
 	}
 
-	stagingDir := filepath.Join(h.instancesDir, id+".login")
-	finalDir := filepath.Join(h.instancesDir, id)
-	_ = os.RemoveAll(stagingDir)
-	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
-		h.mu.Unlock()
-		hubFailure(http.StatusInternalServerError, fmt.Sprintf("prepare login dir: %v", err)).write(w)
+	if isClosedCh(l.aborted) {
+		_ = os.RemoveAll(stagingDir)
+		close(l.settled)
+		h.finishLogin(l, hubFailure(http.StatusRequestTimeout, "login canceled"))
+		l.reply.write(w)
 		return
 	}
-
-	l := &nativeHubLogin{
-		id:         id,
-		username:   req.Username,
-		stagingDir: stagingDir,
-		finalDir:   finalDir,
-		done:       make(chan struct{}),
-		settled:    make(chan struct{}),
-	}
-	h.logins[id] = l
-	h.mu.Unlock()
 
 	auth, err := startNativeAuth(h.serverBin, h.runtimeDir, stagingDir, h.proxy, req.Username, req.Password, func(line string) {
 		h.logLine(fmt.Sprintf("[native-lite login %s] %s", id[:8], line))
@@ -996,10 +1070,10 @@ func (h *NativeHub) handleLogin(w http.ResponseWriter, r *http.Request) {
 		l.reply.write(w)
 		return
 	}
-	l.auth = auth
+	l.attachAuth(auth)
 
-	go h.watchLogin(l)
-	h.waitLogin(r.Context(), l, true).write(w)
+	go h.watchLogin(l, auth)
+	h.waitLogin(r.Context(), l, auth, true).write(w)
 }
 
 func (h *NativeHub) handleTwoFactor(w http.ResponseWriter, r *http.Request) {
@@ -1033,13 +1107,24 @@ func (h *NativeHub) handleTwoFactor(w http.ResponseWriter, r *http.Request) {
 	h.submitLoginCode(r.Context(), strings.ToLower(selector), code).write(w)
 }
 
-func (h *NativeHub) watchLogin(l *nativeHubLogin) {
+func formatLoginFailureMsg(reason string, exitCode int) string {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		return fmt.Sprintf("login failed (exit code %d)", exitCode)
+	}
+	if strings.HasPrefix(reason, "login failed") {
+		return reason
+	}
+	return "login failed: " + reason
+}
+
+func (h *NativeHub) watchLogin(l *nativeHubLogin, auth *nativeAuthSession) {
 	// Guard against a misbehaving child hanging forever after prompting for 2FA.
 	hardCap := max(h.loginTimeout+time.Duration(nativeTwoFactorDef)*time.Second+30*time.Second, 210*time.Second)
 	guard := time.AfterFunc(hardCap, l.abort)
-	<-l.auth.Done()
+	<-auth.Done()
 	guard.Stop()
-	out := l.auth.Outcome()
+	out := auth.Outcome()
 	if out.OK {
 		h.finalizeLogin(l, out)
 		return
@@ -1051,11 +1136,15 @@ func (h *NativeHub) watchLogin(l *nativeHubLogin) {
 	case out.Aborted:
 		h.finishLogin(l, hubFailure(http.StatusRequestTimeout, "login canceled"))
 	case out.TimedOut:
-		h.finishLogin(l, hubFailure(http.StatusGatewayTimeout, firstNonEmpty(out.Reason, "login timeout")))
+		rep := hubFailure(http.StatusGatewayTimeout, "login timeout")
+		if r := strings.TrimSpace(out.Reason); r != "" && r != "login timeout" {
+			rep.Data = map[string]any{"reason": r}
+		}
+		h.finishLogin(l, rep)
 	case out.InvalidInput:
 		h.finishLogin(l, hubFailure(http.StatusBadRequest, firstNonEmpty(out.Reason, "invalid login input")))
 	default:
-		h.finishLogin(l, hubFailure(http.StatusUnauthorized, firstNonEmpty(out.Reason, fmt.Sprintf("login failed (exit code %d)", out.ExitCode))))
+		h.finishLogin(l, hubFailure(http.StatusUnauthorized, formatLoginFailureMsg(out.Reason, out.ExitCode)))
 	}
 }
 
@@ -1066,8 +1155,7 @@ func (h *NativeHub) finalizeLogin(l *nativeHubLogin, out nativeAuthOutcome) {
 	accountName := firstNonEmpty(out.Account, l.username)
 	_ = writeFileDurably(filepath.Join(l.stagingDir, "APPLE_ID"), []byte(accountName+"\n"), 0o600)
 	_ = prepareAccountDir(l.stagingDir)
-	_ = os.RemoveAll(l.finalDir)
-	if err := os.Rename(l.stagingDir, l.finalDir); err != nil {
+	if err := swapAccountDir(l.stagingDir, l.finalDir); err != nil {
 		_ = os.RemoveAll(l.stagingDir)
 		close(l.settled)
 		h.finishLogin(l, hubFailure(http.StatusInternalServerError, fmt.Sprintf("save session failed: %v", err)))
@@ -1099,12 +1187,12 @@ func (h *NativeHub) finishLogin(l *nativeHubLogin, rep hubReply) {
 	close(l.done)
 }
 
-func (h *NativeHub) waitLogin(ctx context.Context, l *nativeHubLogin, mayPrompt bool) hubReply {
+func (h *NativeHub) waitLogin(ctx context.Context, l *nativeHubLogin, auth *nativeAuthSession, mayPrompt bool) hubReply {
 	timer := time.NewTimer(h.loginTimeout)
 	defer timer.Stop()
 	var prompted <-chan struct{}
 	if mayPrompt {
-		prompted = l.auth.Prompted()
+		prompted = auth.Prompted()
 	}
 	for {
 		select {
@@ -1120,7 +1208,7 @@ func (h *NativeHub) waitLogin(ctx context.Context, l *nativeHubLogin, mayPrompt 
 			l.answered = true
 			l.mu.Unlock()
 			if first {
-				challenge, timeoutSec := l.auth.PromptInfo()
+				challenge, timeoutSec := auth.PromptInfo()
 				data := map[string]any{
 					"loginId":        l.id,
 					"timeoutSeconds": timeoutSec,
@@ -1149,7 +1237,11 @@ func (h *NativeHub) submitLoginCode(ctx context.Context, id, code string) hubRep
 	h.mu.Lock()
 	l := h.logins[id]
 	h.mu.Unlock()
-	if l == nil || l.auth == nil || !isClosedCh(l.auth.Prompted()) || l.auth.Aborted() || isClosedCh(l.settled) {
+	if l == nil {
+		return hubFailure(http.StatusNotFound, "no pending login for this account, restart login without code")
+	}
+	auth := l.getAuth()
+	if auth == nil || !isClosedCh(auth.Prompted()) || isClosedCh(l.aborted) || auth.Aborted() || isClosedCh(l.settled) {
 		return hubFailure(http.StatusNotFound, "no pending login for this account, restart login without code")
 	}
 	l.mu.Lock()
@@ -1159,13 +1251,13 @@ func (h *NativeHub) submitLoginCode(ctx context.Context, id, code string) hubRep
 	}
 	l.verifying = true
 	l.mu.Unlock()
-	if err := l.auth.SubmitCode(code); err != nil {
+	if err := auth.SubmitCode(code); err != nil {
 		l.mu.Lock()
 		l.verifying = false
 		l.mu.Unlock()
 		return hubFailure(http.StatusInternalServerError, fmt.Sprintf("write 2fa code: %v", err))
 	}
-	return h.waitLogin(ctx, l, false)
+	return h.waitLogin(ctx, l, auth, false)
 }
 
 func (h *NativeHub) handleLogout(w http.ResponseWriter, r *http.Request) {
@@ -1201,23 +1293,46 @@ func (h *NativeHub) handleDeleteAccount(w http.ResponseWriter, r *http.Request) 
 }
 
 func (h *NativeHub) logoutAccount(selector string) {
-	h.mu.Lock()
-	targetID := ""
-	for _, a := range h.accounts {
-		if a.id == selector || (a.name != "" && strings.EqualFold(a.name, selector)) {
-			targetID = a.id
-			break
+	var (
+		targetID string
+		pending  *nativeHubLogin
+		doneCh   chan struct{}
+	)
+	for {
+		h.mu.Lock()
+		targetID = ""
+		for _, a := range h.accounts {
+			if a.id == selector || (a.name != "" && strings.EqualFold(a.name, selector)) {
+				targetID = a.id
+				break
+			}
 		}
-	}
-	if targetID == "" {
-		if canonicalUUID.MatchString(strings.ToLower(selector)) {
-			targetID = strings.ToLower(selector)
-		} else {
-			targetID = InstanceID(selector)
+		if targetID == "" {
+			if canonicalUUID.MatchString(strings.ToLower(selector)) {
+				targetID = strings.ToLower(selector)
+			} else {
+				targetID = InstanceID(selector)
+			}
 		}
+		if waitCh := h.removing[targetID]; waitCh != nil {
+			h.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		doneCh = make(chan struct{})
+		h.removing[targetID] = doneCh
+		pending = h.logins[targetID]
+		h.mu.Unlock()
+		break
 	}
-	pending := h.logins[targetID]
-	h.mu.Unlock()
+	defer func() {
+		h.mu.Lock()
+		if h.removing[targetID] == doneCh {
+			delete(h.removing, targetID)
+		}
+		h.mu.Unlock()
+		close(doneCh)
+	}()
 
 	if pending != nil {
 		pending.abort()
@@ -1230,11 +1345,17 @@ func (h *NativeHub) logoutAccount(selector string) {
 	if loginDir, ok := safeJoinUnder(h.instancesDir, targetID+".login"); ok {
 		_ = os.RemoveAll(loginDir)
 	}
+	if bakDir, ok := safeJoinUnder(h.instancesDir, targetID+".bak"); ok {
+		_ = os.RemoveAll(bakDir)
+	}
 
 	h.regMu.Lock()
 	_ = removeRegistryEntry(h.registryPath, targetID)
 	h.regMu.Unlock()
 
+	h.mu.Lock()
+	h.hubEpoch++
+	h.mu.Unlock()
 	if h.onEpochChange != nil {
 		h.onEpochChange()
 	}
@@ -1271,12 +1392,17 @@ func (h *NativeHub) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	reply, err := h.callChild(acct, acct.slots, http.MethodGet, "/key", "adamId=0&uri="+hubPrefetchKeyURI, nil)
+	reply, err := h.callChild(r.Context(), acct, acct.slots, http.MethodGet, "/key", "adamId=0&uri="+hubPrefetchKeyURI, nil)
 	if err != nil {
 		hubFailure(http.StatusServiceUnavailable, err.Error()).write(w)
 		return
 	}
-	if code := hubReplyCode(reply); code != 0 {
+	code, ok := hubReplyCode(reply)
+	if !ok {
+		hubFailure(http.StatusBadGateway, "invalid key probe reply from native-lite-server").write(w)
+		return
+	}
+	if code != 0 {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(reply)
@@ -1311,7 +1437,7 @@ func (h *NativeHub) handleResource(route string) http.HandlerFunc {
 		accountSel := firstNonEmpty(q.Get("instance"), q.Get("account"))
 		regionSel := strings.ToLower(strings.TrimSpace(q.Get("region")))
 		fwdQuery := stripHubRouteParams(r.URL.RawQuery, q)
-		h.forward(w, r.Method, route, fwdQuery, adamID, accountSel, regionSel, nil)
+		h.forward(r.Context(), w, r.Method, route, fwdQuery, adamID, accountSel, regionSel, nil)
 	}
 }
 
@@ -1338,7 +1464,7 @@ func (h *NativeHub) handleLicense(w http.ResponseWriter, r *http.Request) {
 	accountSel := firstNonEmpty(q.Get("instance"), q.Get("account"))
 	regionSel := strings.ToLower(strings.TrimSpace(q.Get("region")))
 	fwdQuery := stripHubRouteParams(r.URL.RawQuery, q)
-	h.forward(w, http.MethodPost, "/license", fwdQuery, body.AdamID, accountSel, regionSel, raw)
+	h.forward(r.Context(), w, http.MethodPost, "/license", fwdQuery, body.AdamID, accountSel, regionSel, raw)
 }
 
 func stripHubRouteParams(rawQuery string, parsed url.Values) string {
@@ -1355,21 +1481,25 @@ func stripHubRouteParams(rawQuery string, parsed url.Values) string {
 	return cp.Encode()
 }
 
-func (h *NativeHub) forward(w http.ResponseWriter, method, route, rawQuery, adamID, accountSel, regionSel string, body []byte) {
-	start := time.Now()
-	candidates := h.candidates(adamID, accountSel, regionSel)
+func (h *NativeHub) forward(ctx context.Context, w http.ResponseWriter, method, route, rawQuery, adamID, accountSel, regionSel string, body []byte) {
+	budgetCtx, cancelBudget := context.WithTimeout(ctx, hubRequestBudget)
+	defer cancelBudget()
+	candidates := h.candidates(budgetCtx, adamID, accountSel, regionSel)
 	if len(candidates) == 0 {
 		hubFailure(http.StatusServiceUnavailable, "no logged-in wrapper account is ready").write(w)
 		return
 	}
 	var last []byte
 	for i, a := range candidates {
-		if i >= 3 || time.Since(start) >= hubRequestBudget {
+		if i >= 3 || budgetCtx.Err() != nil {
 			break
 		}
-		reply, err := h.callChild(a, a.slots, method, route, rawQuery, body)
+		reply, err := h.callChild(budgetCtx, a, a.slots, method, route, rawQuery, body)
 		if err != nil {
 			h.logLine(fmt.Sprintf("[native-lite %s] %s adamId=%s failed: %v", a.id[:8], route, adamID, err))
+			if budgetCtx.Err() != nil {
+				break
+			}
 			h.mu.Lock()
 			a.keyFails++
 			if a.keyFails >= hubDegradeThreshold {
@@ -1378,7 +1508,11 @@ func (h *NativeHub) forward(w http.ResponseWriter, method, route, rawQuery, adam
 			h.mu.Unlock()
 			continue
 		}
-		code := hubReplyCode(reply)
+		code, ok := hubReplyCode(reply)
+		if !ok {
+			h.logLine(fmt.Sprintf("[native-lite %s] %s adamId=%s invalid envelope", a.id[:8], route, adamID))
+			continue
+		}
 		if code == 0 {
 			h.mu.Lock()
 			a.keyFails = 0
@@ -1406,7 +1540,7 @@ func (h *NativeHub) forward(w http.ResponseWriter, method, route, rawQuery, adam
 	hubFailure(http.StatusServiceUnavailable, "no wrapper account answered").write(w)
 }
 
-func (h *NativeHub) candidates(adamID, accountSel, regionSel string) []*nativeHubAccount {
+func (h *NativeHub) candidates(parentCtx context.Context, adamID, accountSel, regionSel string) []*nativeHubAccount {
 	h.mu.Lock()
 	var ready []*nativeHubAccount
 	regions := map[string]bool{}
@@ -1437,7 +1571,7 @@ func (h *NativeHub) candidates(adamID, accountSel, regionSel string) []*nativeHu
 		rand.Shuffle(len(ready), func(i, j int) { ready[i], ready[j] = ready[j], ready[i] })
 		return ready
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(parentCtx, 10*time.Second)
 	defer cancel()
 	serves := h.catalog.servingRegions(ctx, regions, adamID)
 	if serves != nil {
@@ -1455,10 +1589,15 @@ func (h *NativeHub) candidates(adamID, accountSel, regionSel string) []*nativeHu
 	return ready
 }
 
-func (h *NativeHub) callChild(a *nativeHubAccount, slots chan struct{}, method, route, rawQuery string, body []byte) ([]byte, error) {
+func (h *NativeHub) callChild(parentCtx context.Context, a *nativeHubAccount, slots chan struct{}, method, route, rawQuery string, body []byte) ([]byte, error) {
+	slotTimer := time.NewTimer(hubSlotWait)
 	select {
 	case slots <- struct{}{}:
-	case <-time.After(hubSlotWait):
+		slotTimer.Stop()
+	case <-parentCtx.Done():
+		slotTimer.Stop()
+		return nil, parentCtx.Err()
+	case <-slotTimer.C:
 		return nil, errors.New("the wrapper is busy")
 	}
 	defer func() { <-slots }()
@@ -1469,7 +1608,7 @@ func (h *NativeHub) callChild(a *nativeHubAccount, slots chan struct{}, method, 
 	if port == 0 {
 		return nil, errors.New("the wrapper is not running")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), hubUpstreamLimit)
+	ctx, cancel := context.WithTimeout(parentCtx, hubUpstreamLimit)
 	defer cancel()
 	u := "http://127.0.0.1:" + strconv.Itoa(port) + route
 	if rawQuery != "" {
@@ -1498,17 +1637,24 @@ func (h *NativeHub) callChild(a *nativeHubAccount, slots chan struct{}, method, 
 	if len(bytes.TrimSpace(raw)) == 0 {
 		return nil, fmt.Errorf("empty reply from native-lite-server (HTTP %d)", resp.StatusCode)
 	}
+	code, ok := hubReplyCode(raw)
+	if !ok {
+		return nil, fmt.Errorf("invalid JSON reply from native-lite-server (HTTP %d)", resp.StatusCode)
+	}
+	if resp.StatusCode >= http.StatusBadRequest && code == 0 {
+		return nil, fmt.Errorf("unexpected HTTP %d with code 0 from native-lite-server", resp.StatusCode)
+	}
 	return raw, nil
 }
 
-func hubReplyCode(body []byte) int {
+func hubReplyCode(body []byte) (int, bool) {
 	var env struct {
 		Code *int `json:"code"`
 	}
 	if json.Unmarshal(body, &env) != nil || env.Code == nil {
-		return 0
+		return 0, false
 	}
-	return *env.Code
+	return *env.Code, true
 }
 
 // --- Lightweight multi-storefront catalog router ---

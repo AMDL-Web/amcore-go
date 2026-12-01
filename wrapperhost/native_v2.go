@@ -142,6 +142,14 @@ type nativeProcessOptions struct {
 }
 
 func startNativeProcess(path, dir string, args []string, opts nativeProcessOptions) (*nativeProcess, error) {
+	if absPath, err := filepath.Abs(path); err == nil {
+		path = absPath
+	}
+	if dir != "" {
+		if absDir, err := filepath.Abs(dir); err == nil {
+			dir = absDir
+		}
+	}
 	cmd := exec.Command(path, args...)
 	cmd.Dir = dir
 
@@ -424,8 +432,9 @@ func (s *nativeAuthSession) wait() {
 	select {
 	case <-s.proc.done:
 	case <-s.aborted:
-		s.proc.kill()
 	}
+	// Always release process-group/Job Object handles, even on normal exit.
+	s.proc.kill()
 	<-s.proc.output
 	code := s.proc.exitCode()
 	aborted := isClosedCh(s.aborted)
@@ -538,6 +547,35 @@ func writeFileDurably(path string, data []byte, perm os.FileMode) error {
 		return err
 	}
 	_ = syncDir(dir)
+	return nil
+}
+
+// swapAccountDir replaces finalDir with stagingDir while preserving any
+// existing session on rename failure via a recoverable backup directory.
+func swapAccountDir(stagingDir, finalDir string) error {
+	backupDir := finalDir + ".bak"
+	_ = os.RemoveAll(backupDir)
+
+	hadBackup := false
+	if _, err := os.Stat(finalDir); err == nil {
+		if err := os.Rename(finalDir, backupDir); err != nil {
+			return err
+		}
+		hadBackup = true
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	if err := os.Rename(stagingDir, finalDir); err != nil {
+		if hadBackup {
+			_ = os.Rename(backupDir, finalDir)
+		}
+		return err
+	}
+	if hadBackup {
+		_ = os.RemoveAll(backupDir)
+	}
+	_ = syncDir(filepath.Dir(finalDir))
 	return nil
 }
 

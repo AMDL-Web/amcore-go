@@ -78,14 +78,26 @@ func (r *nativeRun) end(graceful bool) {
 }
 
 func (h *Host) spawnNativeServerOnce(ctx context.Context, run *nativeRun) (*nativeProcess, string, string, error) {
-	if err := prepareAccountDir(run.accountDir); err != nil {
+	runtimeDir := run.runtimeDir
+	if abs, err := filepath.Abs(runtimeDir); err == nil {
+		runtimeDir = abs
+	}
+	accountDir := run.accountDir
+	if abs, err := filepath.Abs(accountDir); err == nil {
+		accountDir = abs
+	}
+	serverBin := run.serverBin
+	if abs, err := filepath.Abs(serverBin); err == nil {
+		serverBin = abs
+	}
+	if err := prepareAccountDir(accountDir); err != nil {
 		return nil, "", "", fmt.Errorf("prepare native account dir: %w", err)
 	}
 	port, err := pickFreePort()
 	if err != nil {
 		return nil, "", "", err
 	}
-	args := nativeServeArgs(run.runtimeDir, run.accountDir, port, "")
+	args := nativeServeArgs(runtimeDir, accountDir, port, "")
 	prefix := "[native-lite " + run.accountID[:8] + "] "
 
 	var (
@@ -102,7 +114,7 @@ func (h *Host) spawnNativeServerOnce(ctx context.Context, run *nativeRun) (*nati
 		})
 	}
 
-	p, err := startNativeProcess(run.serverBin, run.runtimeDir, args, nativeProcessOptions{
+	p, err := startNativeProcess(serverBin, runtimeDir, args, nativeProcessOptions{
 		onStdout: handleLine,
 		onStderr: handleLine,
 	})
@@ -350,20 +362,47 @@ type localNativeLogin struct {
 	username   string
 	stagingDir string
 	finalDir   string
-	auth       *nativeAuthSession
 
-	answered bool
-	settled  chan struct{}
-	done     chan struct{}
+	mu        sync.Mutex
+	auth      *nativeAuthSession
+	aborted   chan struct{}
+	abortOnce sync.Once
+	answered  bool
+	settled   chan struct{}
+	done      chan struct{}
 
 	result loginReply
 	ep     Endpoint
 }
 
 func (l *localNativeLogin) abort() {
-	if l.auth != nil {
-		l.auth.Abort()
+	l.abortOnce.Do(func() {
+		close(l.aborted)
+		l.mu.Lock()
+		auth := l.auth
+		l.mu.Unlock()
+		if auth != nil {
+			auth.Abort()
+		}
+	})
+}
+
+func (l *localNativeLogin) attachAuth(auth *nativeAuthSession) bool {
+	l.mu.Lock()
+	l.auth = auth
+	aborted := isClosedCh(l.aborted)
+	l.mu.Unlock()
+	if aborted {
+		auth.Abort()
+		return false
 	}
+	return true
+}
+
+func (l *localNativeLogin) getAuth() *nativeAuthSession {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.auth
 }
 
 func (l *localNativeLogin) waitChild(d time.Duration) {
@@ -422,6 +461,15 @@ func (h *Host) startLocalNativeLogin(ctx context.Context, id, username, password
 			continue
 		}
 		instancesDir := filepath.Join(h.localAccountsDirLocked(), "instances")
+		if abs, err := filepath.Abs(instancesDir); err == nil {
+			instancesDir = abs
+		}
+		if abs, err := filepath.Abs(runtimeDir); err == nil {
+			runtimeDir = abs
+		}
+		if abs, err := filepath.Abs(serverBin); err == nil {
+			serverBin = abs
+		}
 		stagingDir := filepath.Join(instancesDir, id+".login")
 		finalDir := filepath.Join(instancesDir, id)
 		l := &localNativeLogin{
@@ -429,6 +477,7 @@ func (h *Host) startLocalNativeLogin(ctx context.Context, id, username, password
 			username:   username,
 			stagingDir: stagingDir,
 			finalDir:   finalDir,
+			aborted:    make(chan struct{}),
 			settled:    make(chan struct{}),
 			done:       make(chan struct{}),
 		}
@@ -441,6 +490,12 @@ func (h *Host) startLocalNativeLogin(ctx context.Context, id, username, password
 		// Stop any running local native-lite-server before signing in so there is
 		// no concurrent Apple session contention or Windows file lock on instances/<id>.
 		h.stopLocalServerOnly(false)
+
+		if isClosedCh(l.aborted) {
+			close(l.settled)
+			h.finishLocalNativeLogin(l, loginReply{Code: 1, Msg: "login canceled"}, Endpoint{})
+			return l.result, Endpoint{}, nil
+		}
 
 		if err := os.RemoveAll(stagingDir); err != nil {
 			close(l.settled)
@@ -463,15 +518,15 @@ func (h *Host) startLocalNativeLogin(ctx context.Context, id, username, password
 			h.finishLocalNativeLogin(l, loginReply{Code: 1, Msg: fmt.Sprintf("login failed: %v", err)}, Endpoint{})
 			return l.result, Endpoint{}, nil
 		}
-		l.auth = auth
-		go h.runLocalNativeLogin(l)
-		return h.waitLocalNativeLogin(ctx, l, true)
+		l.attachAuth(auth)
+		go h.runLocalNativeLogin(l, auth)
+		return h.waitLocalNativeLogin(ctx, l, auth, true)
 	}
 }
 
-func (h *Host) runLocalNativeLogin(l *localNativeLogin) {
-	<-l.auth.Done()
-	out := l.auth.Outcome()
+func (h *Host) runLocalNativeLogin(l *localNativeLogin, auth *nativeAuthSession) {
+	<-auth.Done()
+	out := auth.Outcome()
 	if out.OK {
 		h.finalizeLocalNativeLogin(l, out)
 		return
@@ -488,8 +543,7 @@ func (h *Host) finalizeLocalNativeLogin(l *localNativeLogin, out nativeAuthOutco
 	accountName := firstNonEmpty(out.Account, l.username)
 	_ = writeFileDurably(filepath.Join(l.stagingDir, "APPLE_ID"), []byte(accountName+"\n"), 0o600)
 	_ = prepareAccountDir(l.stagingDir)
-	_ = os.RemoveAll(l.finalDir)
-	if err := os.Rename(l.stagingDir, l.finalDir); err != nil {
+	if err := swapAccountDir(l.stagingDir, l.finalDir); err != nil {
 		_ = os.RemoveAll(l.stagingDir)
 		close(l.settled)
 		h.finishLocalNativeLogin(l, loginReply{Code: 1, Msg: fmt.Sprintf("saving signed-in session failed: %v", err)}, Endpoint{})
@@ -523,12 +577,12 @@ func (h *Host) finishLocalNativeLogin(l *localNativeLogin, rep loginReply, ep En
 	close(l.done)
 }
 
-func (h *Host) waitLocalNativeLogin(ctx context.Context, l *localNativeLogin, mayPrompt bool) (loginReply, Endpoint, error) {
+func (h *Host) waitLocalNativeLogin(ctx context.Context, l *localNativeLogin, auth *nativeAuthSession, mayPrompt bool) (loginReply, Endpoint, error) {
 	timer := time.NewTimer(nativeLoginTimeout)
 	defer timer.Stop()
 	var prompted <-chan struct{}
 	if mayPrompt {
-		prompted = l.auth.Prompted()
+		prompted = auth.Prompted()
 	}
 	for {
 		select {
@@ -565,13 +619,17 @@ func (h *Host) submitLocalNativeCode(ctx context.Context, id, code string) (logi
 	h.mu.Lock()
 	l := h.localLogins[id]
 	h.mu.Unlock()
-	if l == nil || l.auth == nil || !isClosedCh(l.auth.Prompted()) || l.auth.Aborted() || isClosedCh(l.settled) {
+	if l == nil {
 		return loginReply{Code: 1, Msg: "no pending login for this account, restart login without code"}, Endpoint{}, nil
 	}
-	if err := l.auth.SubmitCode(code); err != nil {
+	auth := l.getAuth()
+	if auth == nil || !isClosedCh(auth.Prompted()) || isClosedCh(l.aborted) || auth.Aborted() || isClosedCh(l.settled) {
+		return loginReply{Code: 1, Msg: "no pending login for this account, restart login without code"}, Endpoint{}, nil
+	}
+	if err := auth.SubmitCode(code); err != nil {
 		return loginReply{Code: 1, Msg: fmt.Sprintf("writing the code failed: %v", err)}, Endpoint{}, nil
 	}
-	return h.waitLocalNativeLogin(ctx, l, false)
+	return h.waitLocalNativeLogin(ctx, l, auth, false)
 }
 
 // LogoutAccount removes one locally stored built-in account: aborts any pending

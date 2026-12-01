@@ -114,9 +114,9 @@ func TestNativeHubAuth2FAErrorsAndPersistence(t *testing.T) {
 		wantCode int
 		wantSub  string
 	}{
-		{"badpass", http.StatusUnauthorized, "wrong password"},
+		{"badpass", http.StatusUnauthorized, "login failed: wrong password"},
 		{"badinput", http.StatusBadRequest, "invalid input format"},
-		{"timeout", http.StatusGatewayTimeout, "authentication timed out"},
+		{"timeout", http.StatusGatewayTimeout, "login timeout"},
 	} {
 		_, rep := hubJSON(t, http.MethodPost, hub.URL()+"/accounts/login", "", map[string]string{
 			"username": "fail@example.com",
@@ -127,6 +127,11 @@ func TestNativeHubAuth2FAErrorsAndPersistence(t *testing.T) {
 		}
 		if msg, _ := rep["msg"].(string); !strings.Contains(msg, tc.wantSub) {
 			t.Fatalf("login(%s) msg = %q, want substring %q", tc.pw, msg, tc.wantSub)
+		}
+		if tc.pw == "timeout" {
+			if data, _ := rep["data"].(map[string]any); data == nil || data["reason"] != "authentication timed out" {
+				t.Fatalf("login(timeout) data = %v, want reason=authentication timed out", rep["data"])
+			}
 		}
 	}
 
@@ -452,8 +457,9 @@ func TestNativeHubCrashRecoveryAndEpochChange(t *testing.T) {
 	}
 
 	initialEpoch := statusFirstEpoch(t, hub.URL())
-	if initialEpoch != 1 {
-		t.Fatalf("initial keyEpoch = %d, want 1", initialEpoch)
+	initialHubEpoch := statusHubEpoch(t, hub.URL())
+	if initialEpoch != 1 || initialHubEpoch != 1 {
+		t.Fatalf("initial epochs = (inst:%d, hub:%d), want (1, 1)", initialEpoch, initialHubEpoch)
 	}
 
 	// Trigger child crash (exit code 1) and verify hub automatically restarts it and bumps keyEpoch.
@@ -461,7 +467,7 @@ func TestNativeHubCrashRecoveryAndEpochChange(t *testing.T) {
 
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if ep := statusFirstEpoch(t, hub.URL()); ep > initialEpoch && epochEvents.Load() > 0 {
+		if ep := statusFirstEpoch(t, hub.URL()); ep > initialEpoch && statusHubEpoch(t, hub.URL()) > initialHubEpoch && epochEvents.Load() > 0 {
 			// Verify requests succeed again after recovery.
 			_, okRep := hubJSON(t, http.MethodGet, hub.URL()+"/m3u8?adamId=100", "", nil)
 			if jsonCode(t, okRep) == 0 {
@@ -470,7 +476,7 @@ func TestNativeHubCrashRecoveryAndEpochChange(t *testing.T) {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("child did not recover with incremented epoch (epoch=%d, events=%d)", statusFirstEpoch(t, hub.URL()), epochEvents.Load())
+	t.Fatalf("child did not recover with incremented epoch (inst=%d, hub=%d, events=%d)", statusFirstEpoch(t, hub.URL()), statusHubEpoch(t, hub.URL()), epochEvents.Load())
 }
 
 func TestNativeHubOrphanDiscoveryProxyAndWatchdogRecovery(t *testing.T) {
@@ -524,6 +530,116 @@ func TestNativeHubOrphanDiscoveryProxyAndWatchdogRecovery(t *testing.T) {
 		time.Sleep(50 * time.Millisecond)
 	}
 	t.Fatalf("watchdog exit 124 did not recover (ep1=%d, current=%d)", ep1, statusFirstEpoch(t, hub.URL()))
+}
+
+func TestNativeHubRelativePathsAndNonLoopbackGuard(t *testing.T) {
+	base := t.TempDir()
+	rtAbs := filepath.Join(base, "rt")
+	installFakeNativeV2(t, rtAbs)
+
+	// Refuses non-loopback bind without APIKey.
+	if _, err := StartNativeHub(NativeHubConfig{
+		RuntimeDir: rtAbs,
+		DataDir:    filepath.Join(base, "data-bad"),
+		Host:       "0.0.0.0",
+	}); err == nil {
+		t.Fatal("expected StartNativeHub to reject non-loopback host without APIKey")
+	}
+
+	// Works with relative RuntimeDir and DataDir.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(base); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(origWD) })
+
+	hub, err := StartNativeHub(NativeHubConfig{
+		RuntimeDir:   "rt",
+		DataDir:      "rel-data",
+		ReadyTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("StartNativeHub with relative paths: %v", err)
+	}
+	defer hub.Close()
+
+	_, rep := hubJSON(t, http.MethodPost, hub.URL()+"/login", "", map[string]string{
+		"username": "rel@example.com",
+		"password": "pw",
+	})
+	if jsonCode(t, rep) != 0 {
+		t.Fatalf("login with relative paths = %v", rep)
+	}
+	_, tok := hubJSON(t, http.MethodGet, hub.URL()+"/token", "", nil)
+	if jsonCode(t, tok) != 0 {
+		t.Fatalf("/token with relative paths = %v", tok)
+	}
+}
+
+func TestSwapAccountDirRollbackOnFailure(t *testing.T) {
+	base := t.TempDir()
+	finalDir := filepath.Join(base, "acct")
+	if err := os.MkdirAll(finalDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(finalDir, "MUSIC_TOKEN"), []byte("old-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Missing stagingDir forces rename failure; old session must survive intact.
+	if err := swapAccountDir(filepath.Join(base, "missing-staging"), finalDir); err == nil {
+		t.Fatal("expected swapAccountDir to fail for missing staging dir")
+	}
+	if got := readTrimmedFile(filepath.Join(finalDir, "MUSIC_TOKEN")); got != "old-token" {
+		t.Fatalf("old session lost after failed swap: MUSIC_TOKEN=%q", got)
+	}
+
+	// Valid stagingDir atomically replaces finalDir and cleans up backup.
+	stagingDir := filepath.Join(base, "acct.login")
+	if err := os.MkdirAll(stagingDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(stagingDir, "MUSIC_TOKEN"), []byte("new-token\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := swapAccountDir(stagingDir, finalDir); err != nil {
+		t.Fatalf("swapAccountDir valid: %v", err)
+	}
+	if got := readTrimmedFile(filepath.Join(finalDir, "MUSIC_TOKEN")); got != "new-token" {
+		t.Fatalf("MUSIC_TOKEN = %q, want new-token", got)
+	}
+	if _, err := os.Stat(finalDir + ".bak"); !os.IsNotExist(err) {
+		t.Fatalf("expected backup dir removed, err=%v", err)
+	}
+}
+
+func TestHubReplyCodeStrictValidation(t *testing.T) {
+	if _, ok := hubReplyCode([]byte("404 page not found")); ok {
+		t.Fatal("expected plain text to fail hubReplyCode")
+	}
+	if _, ok := hubReplyCode([]byte(`{"msg":"no code field"}`)); ok {
+		t.Fatal("expected JSON without code field to fail hubReplyCode")
+	}
+	if code, ok := hubReplyCode([]byte(`{"code":0,"msg":"SUCCESS"}`)); !ok || code != 0 {
+		t.Fatalf("hubReplyCode(ok) = (%d, %v), want (0, true)", code, ok)
+	}
+	if code, ok := hubReplyCode([]byte(`{"code":500,"msg":"err"}`)); !ok || code != 500 {
+		t.Fatalf("hubReplyCode(500) = (%d, %v), want (500, true)", code, ok)
+	}
+}
+
+func statusHubEpoch(t *testing.T, baseURL string) uint64 {
+	t.Helper()
+	_, st := hubJSON(t, http.MethodGet, baseURL+"/status", "", nil)
+	data, ok := st["data"].(map[string]any)
+	if !ok {
+		return 0
+	}
+	ep, _ := data["keyEpoch"].(float64)
+	return uint64(ep)
 }
 
 func waitHubReady(t *testing.T, baseURL, apiKey string, wantAccounts int) {
