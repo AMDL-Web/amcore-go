@@ -1,7 +1,8 @@
-// Package wrapperhost coordinates the wrapper an app plays lossless audio
-// through: a remote wrapper-manager, or the local one run by a bundled
-// amdl-vz micro-VM. It starts the local wrapper lazily, stops it when idle,
-// keeps an embedded amcore-go/amhelper server pointed at the active wrapper,
-// and serves the one-time loopback sign-in page for Apple ID two-factor
-// verification.
+// Package wrapperhost supervises native-lite-server processes via CLI protocol
+// v2 and coordinates the wrapper backend an app uses for Apple Music playback
+// and downloads: a remote wrapper-manager, a multi-account in-process
+// NativeHub, or Host's lazy-started local native-lite (with macOS amdl-vz
+// fallback). It also keeps an embedded amcore-go/amhelper server pointed at
+// the active wrapper and serves the one-time loopback sign-in page for Apple
+// ID two-factor verification.
 package wrapperhost

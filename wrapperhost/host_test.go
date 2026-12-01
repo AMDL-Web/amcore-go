@@ -550,6 +550,10 @@ func TestMain(m *testing.M) {
 		runFakeVZ()
 		return
 	}
+	if os.Getenv("WRAPPERHOST_FAKE_NATIVE") == "1" {
+		runFakeNativeV2()
+		return
+	}
 	os.Exit(m.Run())
 }
 
