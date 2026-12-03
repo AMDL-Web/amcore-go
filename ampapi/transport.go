@@ -192,8 +192,8 @@ func (e RequestError) statusText() string {
 // NonRetryableError is a deterministic sentinel error implementing NonRetryable().
 type NonRetryableError string
 
-func (e NonRetryableError) Error() string      { return string(e) }
-func (NonRetryableError) NonRetryable() bool   { return true }
+func (e NonRetryableError) Error() string    { return string(e) }
+func (NonRetryableError) NonRetryable() bool { return true }
 
 // IsNotFound reports whether err (or a wrapped error) is an Apple 404 response.
 func IsNotFound(err error) bool {

@@ -16,12 +16,12 @@ import (
 )
 
 const (
-	defaultUserAgent         = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
-	defaultTokenTTL          = 12 * time.Hour
-	defaultTokenLeeway       = time.Hour
-	tokenRefreshInterval     = time.Minute
-	tokenRefreshLead         = 5 * time.Minute
-	webPlayKidHeaderPrefix   = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ."
+	defaultUserAgent       = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
+	defaultTokenTTL        = 12 * time.Hour
+	defaultTokenLeeway     = time.Hour
+	tokenRefreshInterval   = time.Minute
+	tokenRefreshLead       = 5 * time.Minute
+	webPlayKidHeaderPrefix = "eyJ0eXAiOiJKV1QiLCJhbGciOiJFUzI1NiIsImtpZCI6IldlYlBsYXlLaWQifQ."
 )
 
 var (
