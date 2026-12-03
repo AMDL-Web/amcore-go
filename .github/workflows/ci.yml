@@ -1,0 +1,160 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    outputs:
+      code: ${{ steps.detect.outputs.code }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Detect code changes
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=""
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE"
+          elif [ "$EVENT_NAME" = "push" ] && [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "0000000000000000000000000000000000000000" ]; then
+            base="$PUSH_BEFORE"
+          fi
+
+          if [ -z "$base" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            if ! git fetch --no-tags --depth=1 origin "$base" 2>/dev/null; then
+              echo "code=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if ! files=$(git diff --name-only "$base" HEAD 2>/dev/null) || [ -z "$files" ]; then
+            echo "code=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          code=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              README.md|LICENSE|docs/*)
+                ;;
+              *)
+                code=true
+                break
+                ;;
+            esac
+          done <<< "$files"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+  lint-build:
+    name: Format, vet & build
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/go
+        with:
+          scope: build
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Format check
+        run: |
+          set -euo pipefail
+          unformatted=$(gofmt -l . | while IFS= read -r f; do
+            if ! head -n 5 "$f" | grep -qE '^// Code generated .* DO NOT EDIT\.$'; then
+              echo "$f"
+            fi
+          done)
+          if [ -n "$unformatted" ]; then
+            echo "$unformatted" >&2
+            exit 1
+          fi
+      - name: Vet all modules
+        run: |
+          set -euo pipefail
+          for mod in . activity motionvideo playback player wrapperhost; do
+            echo "=== go vet ($mod) ==="
+            (cd "$mod" && go vet ./...)
+          done
+      - name: Test player with -tags noheaac
+        working-directory: player
+        run: go test -tags noheaac ./...
+      - name: Cross-platform build check
+        run: |
+          set -euo pipefail
+          for target in darwin/arm64 windows/amd64 linux/arm64; do
+            os="${target%/*}"
+            arch="${target#*/}"
+            echo "=== cross-build $target ==="
+            for mod in . activity motionvideo playback player wrapperhost; do
+              (cd "$mod" && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build ./...)
+            done
+          done
+
+  race:
+    name: Test (race)
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/go
+        with:
+          scope: race
+          save: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+      - name: Test all modules with -race in parallel
+        run: |
+          set -euo pipefail
+          tmp=$(mktemp -d)
+          trap 'rm -rf "$tmp"' EXIT
+          mods=(. activity motionvideo playback player wrapperhost)
+          pids=()
+          for i in "${!mods[@]}"; do
+            mod="${mods[$i]}"
+            log="$tmp/$i.log"
+            (cd "$mod" && go test -race ./...) >"$log" 2>&1 &
+            pids+=("$!")
+          done
+          failed=0
+          for i in "${!mods[@]}"; do
+            mod="${mods[$i]}"
+            log="$tmp/$i.log"
+            if wait "${pids[$i]}"; then
+              echo "=== PASS: $mod ==="
+              cat "$log"
+            else
+              echo "=== FAIL: $mod ===" >&2
+              cat "$log" >&2
+              failed=1
+            fi
+          done
+          exit "$failed"
