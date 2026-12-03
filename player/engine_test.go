@@ -242,8 +242,7 @@ func TestEngineOpensKeptSongWithoutURL(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "the download to be kept", 2*time.Second, func() bool {
-		p, _ := h.Download.Progress(), true
-		return p == 1
+		return h.Download.Progress() == 1 && cache.Has("song", "high")
 	})
 	h.Close()
 
@@ -365,7 +364,7 @@ func TestEnginePrefetchKeepsDownloadAliveAfterPrepare(t *testing.T) {
 		t.Fatal("ClaimAhead returned nil")
 	}
 	waitFor(t, "prefetched download to finish completely", 2*time.Second, func() bool {
-		return h.Download.Progress() == 1
+		return h.Download.Progress() == 1 && cache.Has("song", "high")
 	})
 	if !cache.Has("song", "high") {
 		t.Fatal("prefetched song was not kept in cache after finishing download")
