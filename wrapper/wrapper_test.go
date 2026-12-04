@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -668,7 +669,7 @@ func TestPreparePrefetchParallelDecryptAndOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat storeDir: %v", err)
 	}
-	if info.Mode().Perm() != 0o700 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		t.Fatalf("storeDir mode = %o, want 0700", info.Mode().Perm())
 	}
 	entries, err := os.ReadDir(storeDir)
@@ -683,7 +684,7 @@ func TestPreparePrefetchParallelDecryptAndOptions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fi.Mode().Perm() != 0o600 {
+		if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 			t.Fatalf("store file %s mode = %o, want 0600", e.Name(), fi.Mode().Perm())
 		}
 		if fi.Size() > 128 {

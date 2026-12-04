@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -182,8 +183,12 @@ track.mp4
 	if registered["key"] != keyHex {
 		t.Fatalf("registered key %v in %+v", registered["key"], registered)
 	}
-	if info, err := os.Stat(filepath.Join(dir, stateFileName)); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("state mode %v, %v", info.Mode(), err)
+	info, err := os.Stat(filepath.Join(dir, stateFileName))
+	if err != nil {
+		t.Fatalf("stat state file: %v", err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("state mode %v, want 0600", info.Mode())
 	}
 }
 
