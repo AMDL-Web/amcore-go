@@ -109,6 +109,7 @@ func (c *Client) UsesDecryptSample(ctx context.Context) bool {
 		return false
 	}
 	if body.Capabilities == nil {
+		c.recordStatusCapabilities(body)
 		// Only cache legacy /key mode once at least one account is ready; while
 		// booting, capabilities may not be populated yet.
 		if body.Ready == nil || *body.Ready {
@@ -291,7 +292,11 @@ func (c *Client) fetchTemplateOnce(ctx context.Context, adamID, key string, need
 		raw []byte
 	)
 	err := c.withKeyPermits(ctx, needed, func() error {
-		data, err := c.call(ctx, http.MethodGet, "/key", url.Values{"adamId": {adamID}, "uri": {key}}, nil)
+		params := url.Values{"adamId": {adamID}, "uri": {key}}
+		if c.SupportsCompactKey() {
+			params.Set("format", "aes128cbc")
+		}
+		data, err := c.call(ctx, http.MethodGet, "/key", params, nil)
 		if err != nil {
 			return err
 		}

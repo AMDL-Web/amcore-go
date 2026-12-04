@@ -754,56 +754,73 @@ func safeJoinUnder(baseDir, name string) (string, bool) {
 	return target, true
 }
 
-func probeNativeStatus(ctx context.Context, client *http.Client, baseURL string) (region string, keyEpoch uint64, ok bool) {
+type nativeCapabilities struct {
+	Key           bool     `json:"key"`
+	DecryptSample bool     `json:"decryptSample,omitempty"`
+	KeyFormats    []string `json:"keyFormats,omitempty"`
+}
+
+type nativeStatusInfo struct {
+	region   string
+	keyEpoch uint64
+	caps     *nativeCapabilities
+}
+
+func probeNativeStatus(ctx context.Context, client *http.Client, baseURL string) (nativeStatusInfo, bool) {
 	probeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, strings.TrimRight(baseURL, "/")+"/status", nil)
 	if err != nil {
-		return "", 0, false
+		return nativeStatusInfo{}, false
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return "", 0, false
+		return nativeStatusInfo{}, false
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return "", 0, false
+		return nativeStatusInfo{}, false
 	}
 	var env struct {
 		Code *int `json:"code"`
 		Data struct {
-			Regions  []string `json:"regions"`
-			KeyEpoch uint64   `json:"keyEpoch"`
+			Regions      []string            `json:"regions"`
+			KeyEpoch     uint64              `json:"keyEpoch"`
+			Capabilities *nativeCapabilities `json:"capabilities"`
 		} `json:"data"`
 	}
 	if json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&env) != nil {
-		return "", 0, false
+		return nativeStatusInfo{}, false
 	}
 	if env.Code != nil && *env.Code != 0 {
-		return "", 0, false
+		return nativeStatusInfo{}, false
 	}
 	if len(env.Data.Regions) == 0 {
-		return "", 0, false
+		return nativeStatusInfo{}, false
 	}
-	return strings.ToLower(strings.TrimSpace(env.Data.Regions[0])), env.Data.KeyEpoch, true
+	return nativeStatusInfo{
+		region:   strings.ToLower(strings.TrimSpace(env.Data.Regions[0])),
+		keyEpoch: env.Data.KeyEpoch,
+		caps:     env.Data.Capabilities,
+	}, true
 }
 
-func waitNativeReady(ctx context.Context, client *http.Client, p *nativeProcess, stop <-chan struct{}, baseURL string, timeout time.Duration) (string, uint64, error) {
+func waitNativeReady(ctx context.Context, client *http.Client, p *nativeProcess, stop <-chan struct{}, baseURL string, timeout time.Duration) (nativeStatusInfo, error) {
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	ticker := time.NewTicker(nativePollEvery)
 	defer ticker.Stop()
 	for {
-		if region, ep, ok := probeNativeStatus(waitCtx, client, baseURL); ok {
-			return region, ep, nil
+		if info, ok := probeNativeStatus(waitCtx, client, baseURL); ok {
+			return info, nil
 		}
 		select {
 		case <-p.done:
-			return "", 0, fmt.Errorf("native-lite-server exited (code %d) before becoming ready", p.exitCode())
+			return nativeStatusInfo{}, fmt.Errorf("native-lite-server exited (code %d) before becoming ready", p.exitCode())
 		case <-stop:
-			return "", 0, errors.New("stopped")
+			return nativeStatusInfo{}, errors.New("stopped")
 		case <-waitCtx.Done():
-			return "", 0, fmt.Errorf("timed out waiting for native-lite-server: %w", waitCtx.Err())
+			return nativeStatusInfo{}, fmt.Errorf("timed out waiting for native-lite-server: %w", waitCtx.Err())
 		case <-ticker.C:
 		}
 	}

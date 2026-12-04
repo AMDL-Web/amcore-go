@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -128,6 +129,7 @@ type nativeHubAccount struct {
 	port        int
 	degraded    bool
 	keyFails    int
+	caps        *nativeCapabilities
 	epochBase   uint64
 	lastChildEp uint64
 	pubEpoch    uint64
@@ -629,7 +631,7 @@ func (h *NativeHub) superviseAccount(a *nativeHubAccount) {
 		h.mu.Unlock()
 
 		baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-		region, childEp, readyErr := waitNativeReady(context.Background(), h.lites, p, a.stopCh, baseURL, h.readyTimeout)
+		statusInfo, readyErr := waitNativeReady(context.Background(), h.lites, p, a.stopCh, baseURL, h.readyTimeout)
 		if readyErr != nil {
 			if isClosedCh(a.stopCh) {
 				p.terminate(5 * time.Second)
@@ -644,6 +646,7 @@ func (h *NativeHub) superviseAccount(a *nativeHubAccount) {
 			backoff = min(backoff*2, h.restartMax)
 			continue
 		}
+		region, childEp := statusInfo.region, statusInfo.keyEpoch
 
 		var notifyStale bool
 		h.mu.Lock()
@@ -662,6 +665,7 @@ func (h *NativeHub) superviseAccount(a *nativeHubAccount) {
 		}
 		a.port = port
 		a.region = region
+		a.caps = statusInfo.caps
 		a.degraded = false
 		a.keyFails = 0
 		delete(h.pending, a.id)
@@ -692,13 +696,16 @@ func (h *NativeHub) superviseAccount(a *nativeHubAccount) {
 				p.kill()
 				exited = true
 			case <-ticker.C:
-				if _, ep, ok := probeNativeStatus(context.Background(), h.lites, baseURL); ok {
+				if info, ok := probeNativeStatus(context.Background(), h.lites, baseURL); ok {
 					h.mu.Lock()
 					a.keyFails = 0
 					a.degraded = false
+					if info.caps != nil {
+						a.caps = info.caps
+					}
 					h.mu.Unlock()
-					if ep > 0 {
-						h.observeChildEpoch(a, ep)
+					if info.keyEpoch > 0 {
+						h.observeChildEpoch(a, info.keyEpoch)
 					}
 				}
 			}
@@ -861,26 +868,82 @@ func (h *NativeHub) snapshotInstancesLocked() (regions []string, instances []map
 		if a.pubEpoch > 0 {
 			inst["keyEpoch"] = a.pubEpoch
 		}
+		if a.caps != nil {
+			inst["capabilities"] = a.caps
+		}
 		instances = append(instances, inst)
 	}
 	return regions, instances
 }
 
+func (h *NativeHub) aggregateCapabilitiesLocked() *nativeCapabilities {
+	var (
+		readyCount int
+		allKey     = true
+		anyDecrypt bool
+		haveCommon bool
+		common     []string
+	)
+	for _, a := range h.accounts {
+		if !a.readyLocked() {
+			continue
+		}
+		readyCount++
+		if a.caps == nil {
+			return nil
+		}
+		if !a.caps.Key {
+			allKey = false
+		}
+		if a.caps.DecryptSample {
+			anyDecrypt = true
+		}
+		if !haveCommon {
+			common = append([]string(nil), a.caps.KeyFormats...)
+			haveCommon = true
+		} else {
+			filtered := common[:0]
+			for _, f := range common {
+				if slices.Contains(a.caps.KeyFormats, f) {
+					filtered = append(filtered, f)
+				}
+			}
+			common = filtered
+		}
+	}
+	if readyCount == 0 {
+		return nil
+	}
+	out := &nativeCapabilities{
+		Key:           allKey,
+		DecryptSample: !allKey && anyDecrypt,
+	}
+	if len(common) > 0 {
+		out.KeyFormats = common
+	}
+	return out
+}
+
 func (h *NativeHub) handleStatus(w http.ResponseWriter, r *http.Request) {
 	h.mu.Lock()
 	regions, instances := h.snapshotInstancesLocked()
+	caps := h.aggregateCapabilitiesLocked()
 	ready := h.ready
 	clientCount := len(h.accounts)
 	hubEpoch := h.hubEpoch
 	h.mu.Unlock()
 
-	hubSuccess(map[string]any{
+	data := map[string]any{
 		"regions":     regions,
 		"clientCount": clientCount,
 		"ready":       ready,
 		"keyEpoch":    hubEpoch,
 		"instances":   instances,
-	}).write(w)
+	}
+	if caps != nil {
+		data["capabilities"] = caps
+	}
+	hubSuccess(data).write(w)
 }
 
 func (h *NativeHub) handleAccounts(w http.ResponseWriter, r *http.Request) {
@@ -1380,9 +1443,11 @@ func (h *NativeHub) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var acct *nativeHubAccount
+	var compactCheck bool
 	for _, a := range h.accounts {
 		if a.id == req.ID || (req.ID == "" && a.port != 0) {
 			acct = a
+			compactCheck = a.caps != nil && slices.Contains(a.caps.KeyFormats, "aes128cbc")
 			break
 		}
 	}
@@ -1392,7 +1457,11 @@ func (h *NativeHub) handleCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	start := time.Now()
-	reply, err := h.callChild(r.Context(), acct, acct.slots, http.MethodGet, "/key", "adamId=0&uri="+hubPrefetchKeyURI, nil)
+	checkQuery := "adamId=0&uri=" + hubPrefetchKeyURI
+	if compactCheck {
+		checkQuery += "&format=aes128cbc"
+	}
+	reply, err := h.callChild(r.Context(), acct, acct.slots, http.MethodGet, "/key", checkQuery, nil)
 	if err != nil {
 		hubFailure(http.StatusServiceUnavailable, err.Error()).write(w)
 		return

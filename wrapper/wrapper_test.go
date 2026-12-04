@@ -765,6 +765,113 @@ func TestPreparePrefetchParallelDecryptAndOptions(t *testing.T) {
 	}
 }
 
+func TestCompactKeyFormatNegotiation(t *testing.T) {
+	tmplRaw, ct, pt := loadFairPlayGolden(t)
+	parsed, err := parseFairPlayTemplate(tmplRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactRaw, ok := parsed.(interface{ CompactJSON() ([]byte, bool) }).CompactJSON()
+	if !ok {
+		t.Fatal("expected golden template to produce CompactJSON")
+	}
+
+	var lastFormat atomic.Value
+	lastFormat.Store("")
+	var advertiseFormats atomic.Value
+	advertiseFormats.Store([]string{"aes128cbc", "x86"})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			caps := map[string]any{"key": true}
+			if fmts := advertiseFormats.Load().([]string); len(fmts) > 0 {
+				caps["keyFormats"] = fmts
+			}
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{
+				"regions":      []string{"jp"},
+				"capabilities": caps,
+			})
+		case "/key":
+			f := r.URL.Query().Get("format")
+			lastFormat.Store(f)
+			if f == "aes128cbc" {
+				_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(compactRaw) + `}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(tmplRaw) + `}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+
+	// 1. Default client negotiates format=aes128cbc once /status advertises it.
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	st, err := c.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status = %v", err)
+	}
+	if !c.SupportsCompactKey() {
+		t.Fatalf("SupportsCompactKey() = false after status %+v, want true", st.Capabilities)
+	}
+	dec, err := c.Key(ctx, "1720704575", "skd://compact-1")
+	if err != nil {
+		t.Fatalf("Key(compact) = %v", err)
+	}
+	if got := lastFormat.Load().(string); got != "aes128cbc" {
+		t.Fatalf("/key format param = %q, want aes128cbc", got)
+	}
+	buf := append([]byte(nil), ct...)
+	dec.DecryptSample(buf)
+	if !bytes.Equal(buf, pt) {
+		t.Fatal("compact-negotiated key decrypted mismatch")
+	}
+
+	// 2. Custom template parser never opts into format=aes128cbc.
+	customClient, err := NewClient(Config{Address: srv.URL}, WithTemplateParser(parseFairPlayTemplate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer customClient.Close()
+	if _, err := customClient.Status(ctx); err != nil {
+		t.Fatalf("customClient.Status = %v", err)
+	}
+	if customClient.SupportsCompactKey() {
+		t.Fatal("custom parser client should not report SupportsCompactKey()=true")
+	}
+	lastFormat.Store("sentinel")
+	if _, err := customClient.Key(ctx, "1720704575", "skd://compact-custom"); err != nil {
+		t.Fatalf("customClient.Key = %v", err)
+	}
+	if got := lastFormat.Load().(string); got != "" {
+		t.Fatalf("custom parser sent format=%q, want empty", got)
+	}
+
+	// 3. Backend advertising only ["arm64"] does not trigger format=aes128cbc.
+	advertiseFormats.Store([]string{"arm64"})
+	if _, err := c.Status(ctx); err != nil {
+		t.Fatalf("Status(arm64) = %v", err)
+	}
+	if c.SupportsCompactKey() {
+		t.Fatal("SupportsCompactKey() = true for keyFormats=[arm64], want false")
+	}
+	lastFormat.Store("sentinel")
+	if _, err := c.Key(ctx, "1720704575", "skd://arm64-only"); err != nil {
+		t.Fatalf("Key(arm64-only) = %v", err)
+	}
+	if got := lastFormat.Load().(string); got != "" {
+		t.Fatalf("arm64-only backend received format=%q, want empty", got)
+	}
+}
+
 func BenchmarkDecryptFragment(b *testing.B) {
 	tmpl, ct, _ := loadFairPlayGolden(b)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

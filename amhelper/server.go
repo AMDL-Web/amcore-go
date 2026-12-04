@@ -283,7 +283,11 @@ func (w *wrapperBridge) wake() bool {
 		if w.client.UsesDecryptSample(ctx) {
 			return
 		}
-		u := w.baseURL + "/key?" + url.Values{"adamId": {wrapper.PrefetchAdamID}, "uri": {wrapper.PrefetchKeyURI}}.Encode()
+		params := url.Values{"adamId": {wrapper.PrefetchAdamID}, "uri": {wrapper.PrefetchKeyURI}}
+		if w.client.SupportsCompactKey() {
+			params.Set("format", "aes128cbc")
+		}
+		u := w.baseURL + "/key?" + params.Encode()
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		if err != nil {
 			return
