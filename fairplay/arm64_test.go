@@ -35,8 +35,8 @@ func TestArm64TemplateDecrypts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseTemplate: %v", err)
 	}
-	if tmpl.arm64 == nil {
-		t.Fatal("template did not parse as arm64")
+	if tmpl.aes == nil && tmpl.arm64 == nil {
+		t.Fatal("template did not parse as arm64 or verified AES-128-CBC")
 	}
 	got := append([]byte(nil), sample...)
 	tmpl.DecryptSample(got)
@@ -78,13 +78,11 @@ func TestArm64FramePoolRestores8ByteSlots(t *testing.T) {
 	if err != nil {
 		t.Skip("data/template.json not present")
 	}
-	tmpl, err := ParseTemplate(raw)
+	a, err := parseArm64Template(raw)
 	if err != nil {
-		t.Fatalf("ParseTemplate: %v", err)
+		t.Fatalf("parseArm64Template: %v", err)
 	}
-	if tmpl.arm64 == nil {
-		t.Fatal("template did not parse as arm64")
-	}
+	tmpl := &Template{arm64: a}
 
 	// Poison the upper 4 bytes of every written slot in a pooled scratchFrame
 	// owned by tmpl.arm64, then verify decryptSampleArm64 restores all 8 bytes.

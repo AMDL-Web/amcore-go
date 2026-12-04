@@ -1,34 +1,43 @@
 package fairplay
 
 // DecryptSample decrypts sample in place: the 16-byte-aligned prefix runs
-// through the white-box rounds with the CBC chain, a shorter tail is left as
-// is. Safe for concurrent use; each call starts from the template state.
+// through the verified AES-128-CBC fast path (or white-box fallback), leaving
+// any shorter tail unchanged. Safe for concurrent use; each call starts from
+// the template's initial CBC state.
 func (t *Template) DecryptSample(sample []byte) {
+	if t.aes != nil {
+		t.aes.decryptSample(sample)
+		return
+	}
 	if t.arm64 != nil {
 		t.decryptSampleArm64(sample)
 		return
 	}
+	if t.x86 != nil {
+		decryptSampleX86(&t.x86.ctx, &t.x86.stInit, t.x86.r1, sample)
+	}
+}
+
+func decryptSampleX86(ctx *ctxTable, stInit *state, r1 r1Entry, sample []byte) {
 	n := len(sample) / 16
 	if n == 0 {
 		return
 	}
 	ct := sample[:n*16]
-	st := t.stInit
+	st := *stInit
 	// Round 1's entry registers: the template's, and rdi and rsi set per block.
-	regs := round1Regs{rdx: t.r1.rdx, rcx: t.r1.rcx, r9: t.r1.r9, rax: t.r1.rax, rbp: t.r1.rbp}
+	regs := round1Regs{rdx: r1.rdx, rcx: r1.rcx, r9: r1.r9, rax: r1.rax, rbp: r1.rbp}
 	for bi := 0; bi < n; bi++ {
 		regs.rdi = 0x1EB2C6B4 ^ uint32(bi)<<4
 		regs.rsi = 0x8 + uint32(bi)<<4
-		t.decryptBlock(&st, &regs, ct, bi)
+		decryptBlockX86(ctx, &st, &regs, ct, bi)
 	}
 }
 
-// decryptBlock is Temari's process_block. The rounds read ciphertext only
+// decryptBlockX86 is Temari's process_block. The rounds read ciphertext only
 // from block bi, so writing each plaintext block back over ct is safe;
 // tools/temaridiff checks that against Temari's out-of-place decrypt.
-func (t *Template) decryptBlock(st *state, regs *round1Regs, ct []byte, bi int) {
-	ctx := &t.ctx
-
+func decryptBlockX86(ctx *ctxTable, st *state, regs *round1Regs, ct []byte, bi int) {
 	mid := round1_mid(ctx, st, ct, regs)
 	r2 := round1_tail(ctx, st, mid.rax, mid.r13&0xFF, mid.r15&0xFF, mid.r8&0xFF, mid.r14&0xFF)
 	r2v := round2_sub6400(ctx, st, r2.rdi, r2.rsi, r2.rdx, r2.rcx, r2.r8, r2.r9, r2.rax, r2.rbx,

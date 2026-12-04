@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"unsafe"
 )
 
 const (
@@ -29,16 +31,41 @@ const ctxWords = ctxSize / 4
 
 type r1Entry struct{ rdx, rcx, rax, r9, rbp uint32 }
 
-// Template is a parsed white-box decryption template for one content key. It
-// is never modified after ParseTemplate returns.
-type Template struct {
+type x86Template struct {
 	ctx    ctxTable
 	stInit state
 	r1     r1Entry
-	// arm64 is set for a template captured from the arm64 runtime, whose frame
-	// layout cannot be expressed as an x86 template; its rounds are lifted in
-	// arm64rounds.go and its state is described by arm64.go.
+}
+
+// Template is a parsed decryption template for one content key. It is never
+// modified after ParseTemplate returns and is safe for concurrent use.
+//
+// When the white-box template reduces to a cryptographically verified standard
+// AES-128-CBC key and IV (true for Apple's x86_64 and arm64 FairPlay white-box
+// runtimes), aes is populated and the heavyweight white-box tables/frames are
+// discarded, reducing per-key memory from ~72–160 KiB to ~256 bytes and
+// enabling multi-block hardware AES-CBC decryption. If verification ever fails,
+// x86 or arm64 holds the exact white-box fallback state.
+type Template struct {
+	aes   *aesCBCKey
+	x86   *x86Template
 	arm64 *arm64Template
+}
+
+// FastPath reports whether t decrypts via the verified AES-128-CBC fast path
+// (hardware-accelerated multi-block CBC on amd64/arm64).
+func (t *Template) FastPath() bool {
+	return t != nil && t.aes != nil
+}
+
+// CompactJSON returns a compact (~96-byte) JSON encoding of t in the
+// {"arch":"aes128cbc","key":"...","iv":"..."} format accepted by
+// [ParseTemplate]. Returns (nil, false) if t is using the white-box fallback.
+func (t *Template) CompactJSON() ([]byte, bool) {
+	if t == nil || t.aes == nil {
+		return nil, false
+	}
+	return t.aes.compactJSON(), true
 }
 
 // stSlots are the kdContext offsets the state field carries, copied from
@@ -69,49 +96,97 @@ var stSlots = [...]uint16{
 	0x1536, 0x1552, 0x1560, 0x1568, 0x1576, 0x1632, 0x1704, 0x1720, 0x1760,
 }
 
-// ParseTemplate parses one wrapper-lite /key response body (the data object:
-// ctx, state, rcx, rax, rdx, r9, rbp) into an immutable template. As in
-// Temari, ctx and state are required and a missing register reads as zero.
+type x86ParseScratch struct {
+	ctxRaw   [ctxSize + 64]byte
+	stateRaw [stateSize + 512]byte
+	tmpl     x86Template
+}
+
+var x86ScratchPool = sync.Pool{New: func() any { return new(x86ParseScratch) }}
+
+// ParseTemplate parses one wrapper-lite / native-lite /key response body into
+// an immutable [Template]. It supports:
+//   - compact AES-128-CBC payloads ({"arch":"aes128cbc","key":"...","iv":"..."}),
+//   - additive AES-128-CBC fields ("aesKey"+"aesIv") alongside legacy templates,
+//   - x86_64 Temari white-box templates (ctx, state, rcx, rax, rdx, r9, rbp),
+//   - arm64 lifted white-box templates (arch="arm64").
+//
+// For x86_64 and arm64 white-box templates, ParseTemplate extracts the
+// equivalent AES-128-CBC key and IV and cryptographically self-verifies them
+// against 3 blocks of the white-box before activating the hardware fast path.
 func ParseTemplate(body []byte) (*Template, error) {
-	var arch struct {
-		Arch string `json:"arch"`
-	}
-	if err := json.Unmarshal(body, &arch); err != nil {
-		return nil, fmt.Errorf("parse key template: %w", err)
-	}
-	if arch.Arch == "arm64" {
-		t, err := parseArm64Template(body)
-		if err != nil {
-			return nil, err
-		}
-		return &Template{arm64: t}, nil
+	if k, ok := tryParseCanonicalCompactAESCBC(body); ok {
+		return &Template{aes: k}, nil
 	}
 	var raw struct {
-		Ctx   *string `json:"ctx"`
-		State *string `json:"state"`
-		Rcx   *string `json:"rcx"`
-		Rax   *string `json:"rax"`
-		Rdx   *string `json:"rdx"`
-		R9    *string `json:"r9"`
-		Rbp   *string `json:"rbp"`
+		Arch   string   `json:"arch"`
+		Key    *string  `json:"key"`
+		IV     *string  `json:"iv"`
+		AESKey *string  `json:"aesKey"`
+		AESIV  *string  `json:"aesIv"`
+		Ctx    *string  `json:"ctx"`
+		State  *string  `json:"state"`
+		Rcx    *string  `json:"rcx"`
+		Rax    *string  `json:"rax"`
+		Rdx    *string  `json:"rdx"`
+		R9     *string  `json:"r9"`
+		Rbp    *string  `json:"rbp"`
+		Frame  *string  `json:"frame"`
+		X      []string `json:"x"`
+		SpBase *string  `json:"spBase"`
+		CtxB   *string  `json:"ctxBase"`
+		BlkB   *string  `json:"blkBase"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse key template: %w", err)
 	}
+
+	if raw.Arch == "aes128cbc" {
+		if raw.Key == nil || raw.IV == nil {
+			return nil, errInvalidCompactKey
+		}
+		k, err := parseCompactAESCBC(*raw.Key, *raw.IV)
+		if err != nil {
+			return nil, err
+		}
+		return &Template{aes: k}, nil
+	}
+
+	if raw.AESKey != nil && raw.AESIV != nil {
+		if k, err := parseCompactAESCBC(*raw.AESKey, *raw.AESIV); err == nil {
+			return &Template{aes: k}, nil
+		}
+	}
+
+	if raw.Arch == "arm64" {
+		a, err := parseArm64TemplateFields(raw.Ctx, raw.Frame, raw.X, raw.SpBase, raw.CtxB, raw.BlkB)
+		if err != nil {
+			return nil, err
+		}
+		if k, ok := extractArm64AESKey(a); ok {
+			return &Template{aes: k}, nil
+		}
+		return &Template{arm64: a}, nil
+	}
+
 	if raw.Ctx == nil {
 		return nil, errors.New("key template has no ctx field")
 	}
 	if raw.State == nil {
 		return nil, errors.New("key template has no state field")
 	}
-	ctx, err := decodeBase64(*raw.Ctx)
+
+	sc := x86ScratchPool.Get().(*x86ParseScratch)
+	defer x86ScratchPool.Put(sc)
+
+	ctx, err := decodeBase64Scratch(*raw.Ctx, sc.ctxRaw[:])
 	if err != nil {
 		return nil, fmt.Errorf("decode key template ctx: %w", err)
 	}
 	if len(ctx) < ctxSize {
 		return nil, fmt.Errorf("key template ctx is %d bytes, want at least %d", len(ctx), ctxSize)
 	}
-	st, err := decodeBase64(*raw.State)
+	st, err := decodeBase64Scratch(*raw.State, sc.stateRaw[:])
 	if err != nil {
 		return nil, fmt.Errorf("decode key template state: %w", err)
 	}
@@ -119,28 +194,30 @@ func ParseTemplate(body []byte) (*Template, error) {
 		return nil, fmt.Errorf("key template state is %d bytes, want at least %d", len(st), stateSize)
 	}
 
-	t := &Template{}
-	copy(t.ctx.b[:], ctx)
-	for i := range t.ctx.w {
-		t.ctx.w[i] = binary.LittleEndian.Uint32(t.ctx.b[4*i:])
+	xt := &sc.tmpl
+	xt.stInit = state{}
+	xt.r1 = r1Entry{}
+	copy(xt.ctx.b[:], ctx)
+	for i := range xt.ctx.w {
+		xt.ctx.w[i] = binary.LittleEndian.Uint32(xt.ctx.b[4*i:])
 	}
 	for _, off := range stSlots {
 		if int(off) >= stSize {
 			continue
 		}
 		pos := stateSize - int(off)
-		t.stInit[off] = binary.LittleEndian.Uint32(st[pos : pos+4])
+		xt.stInit[off] = binary.LittleEndian.Uint32(st[pos : pos+4])
 	}
 	for _, r := range []struct {
 		name string
 		val  *string
 		dst  *uint32
 	}{
-		{"rcx", raw.Rcx, &t.r1.rcx},
-		{"rax", raw.Rax, &t.r1.rax},
-		{"rdx", raw.Rdx, &t.r1.rdx},
-		{"r9", raw.R9, &t.r1.r9},
-		{"rbp", raw.Rbp, &t.r1.rbp},
+		{"rcx", raw.Rcx, &xt.r1.rcx},
+		{"rax", raw.Rax, &xt.r1.rax},
+		{"rdx", raw.Rdx, &xt.r1.rdx},
+		{"r9", raw.R9, &xt.r1.r9},
+		{"rbp", raw.Rbp, &xt.r1.rbp},
 	} {
 		if r.val == nil {
 			continue
@@ -151,7 +228,15 @@ func ParseTemplate(body []byte) (*Template, error) {
 		}
 		*r.dst = v
 	}
-	return t, nil
+
+	if k, ok := extractX86AESKey(&xt.ctx, &xt.stInit, xt.r1); ok {
+		return &Template{aes: k}, nil
+	}
+
+	// Fallback: retain full white-box state.
+	fallback := new(x86Template)
+	*fallback = *xt
+	return &Template{x86: fallback}, nil
 }
 
 // parseRegister reads a hex register value. r9 and rbp arrive as 64-bit
@@ -169,4 +254,20 @@ func parseRegister(s string) (uint32, error) {
 // decoder does.
 func decodeBase64(s string) ([]byte, error) {
 	return base64.RawStdEncoding.DecodeString(strings.TrimRight(s, "="))
+}
+
+// decodeBase64Scratch decodes s into dst when dst is large enough, avoiding a
+// heap allocation for the decoded byte slice.
+func decodeBase64Scratch(s string, dst []byte) ([]byte, error) {
+	trimmed := strings.TrimRight(s, "=")
+	src := unsafe.Slice(unsafe.StringData(trimmed), len(trimmed))
+	need := base64.RawStdEncoding.DecodedLen(len(src))
+	if need > len(dst) {
+		dst = make([]byte, need)
+	}
+	n, err := base64.RawStdEncoding.Decode(dst, src)
+	if err != nil {
+		return nil, err
+	}
+	return dst[:n], nil
 }

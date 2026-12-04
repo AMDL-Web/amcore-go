@@ -2121,6 +2121,7 @@ func arm64Block(m *arm64Mem) {
     x5 = ((x17 >> 24)) // lsr w5, w17, #0x18
     x5 = ((x5 ^ 0x40)) & 0xffffffff // eor w5, w5, #0x40
     x11 = 0xe03670b // movk w11, #0xe03, lsl #16
+    if m.captureR1 { m.r1Idx[8] = byte(x5) }
     x5 = (ld4(framePtr, x22 - frameBase + 0 + (x5 << 2))) // ldr w5, [x22, w5, uxtw #2]
     x4 = ((x4 + x11)) // add w4, w4, w11
     x11 = (ld4(framePtr, 0x22e8)) // ldr w11, [sp, #0x22e8]
@@ -2131,6 +2132,7 @@ func arm64Block(m *arm64Mem) {
     x4 = ((x5 ^ x11)) // eor w4, w5, w11
     x11 = (ld4(framePtr, 0x2748)) // ldr w11, [sp, #0x2748]
     x9 = (ld4(framePtr, 0x2500)) // ldr w9, [sp, #0x2500]
+    if m.captureR1 { m.r1Idx[5] = byte(x6) }
     x6 = (ld4(framePtr, x25 - frameBase + 0 + (x6 << 2))) // ldr w6, [x25, w6, uxtw #2]
     x1 = ld8(framePtr, 0x26f8) // ldr x1, [sp, #0x26f8]
     x7 = (x12 >> 8) & 0xff // ubfx w7, w12, #8, #8
@@ -2141,11 +2143,13 @@ func arm64Block(m *arm64Mem) {
     x6 = (x17 >> 16) & 0xff // ubfx w6, w17, #0x10, #8
     x9 = (0x2d) // mov w9, #0x2d
     x6 = ((x6 ^ x9)) & 0xffffffff // eor w6, w6, w9
+    if m.captureR1 { m.r1Idx[9] = byte(x6) }
     x6 = (ld4(framePtr, x25 - frameBase + 0 + (x6 << 2))) // ldr w6, [x25, w6, uxtw #2]
     x11 = (ld4(framePtr, 0x22d8)) // ldr w11, [sp, #0x22d8]
     x14 = (0x56) // mov w14, #0x56
     x7 = ((x7 ^ x14)) & 0xffffffff // eor w7, w7, w14
     x21 = ((x0 &^ ((x15) >> 16))) & 0xffffffff // bic w21, w0, w15, lsr #16
+    if m.captureR1 { m.r1Idx[2] = byte(x7) }
     x7 = (ld4(framePtr, x1 - frameBase + 0 + (x7 << 2))) // ldr w7, [x1, w7, uxtw #2]
     x6 = ((x6 ^ x11)) // eor w6, w6, w11
     x11 = (ld4(framePtr, 0x2630)) // ldr w11, [sp, #0x2630]
@@ -2154,11 +2158,13 @@ func arm64Block(m *arm64Mem) {
     x30 = (0xb) // mov w30, #0xb
     x19 = ((x30 ^ ((x15) >> 24))) & 0xffffffff // eor w19, w30, w15, lsr #24
     x5 = (x5 & 0xff) // and x5, x5, #0xff
+    if m.captureR1 { m.r1Idx[12] = byte(x19) }
     x19 = (ld4(framePtr, x22 - frameBase + 0 + (x19 << 2))) // ldr w19, [x22, w19, uxtw #2]
     x4 = ((x4 ^ x7)) // eor w4, w4, w7
     x7 = ((x11 ^ x0)) // eor w7, w11, w0
     x11 = (ld4(framePtr, 0x27f0)) // ldr w11, [sp, #0x27f0]
     x9 = (ld4(framePtr, 0x2508)) // ldr w9, [sp, #0x2508]
+    if m.captureR1 { m.r1Idx[7] = byte(x5); m.r1Idx[13] = byte(x21) }
     x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, x5, lsl #2]
     x21 = (ld4(framePtr, x25 - frameBase + 0 + (x21 << 2))) // ldr w21, [x25, w21, uxtw #2]
     x6 = ((x6 ^ x19)) // eor w6, w6, w19
@@ -2172,21 +2178,25 @@ func arm64Block(m *arm64Mem) {
     x21 = ((x21 ^ x11)) & 0xffffffff // eor w21, w21, w11
     x11 = (0xa) // mov w11, #0xa
     x24 = ((x11 ^ ((x8) >> 24))) & 0xffffffff // eor w24, w11, w8, lsr #24
+    if m.captureR1 { m.r1Idx[4] = byte(x24) }
     x24 = (ld4(framePtr, x22 - frameBase + 0 + (x24 << 2))) // ldr w24, [x22, w24, uxtw #2]
     x11 = (ld4(framePtr, 0x2258)) // ldr w11, [sp, #0x2258]
     x12 = ((x12 >> 24)) // lsr w12, w12, #0x18
     x12 = ((x12 ^ 0x1c)) & 0xffffffff // eor w12, w12, #0x1c
+    if m.captureR1 { m.r1Idx[0] = byte(x12) }
     x12 = (ld4(framePtr, x22 - frameBase + 0 + (x12 << 2))) // ldr w12, [x22, w12, uxtw #2]
     x24 = ((x24 ^ x11)) // eor w24, w24, w11
     x11 = (ld4(framePtr, 0x2638)) // ldr w11, [sp, #0x2638]
     x0 = (ld4(framePtr, 0x2740)) // ldr w0, [sp, #0x2740]
     x7 = (x7 & 0xff) // and x7, x7, #0xff
+    if m.captureR1 { m.r1Idx[15] = byte(x7) }
     x7 = (ld4(framePtr, x23 - frameBase + 0 + (x7 << 2))) // ldr w7, [x23, x7, lsl #2]
     x26 = (0x54) // mov w26, #0x54
     x12 = ((x5 ^ x12)) // eor w12, w5, w12
     x5 = ((x11 ^ x0)) // eor w5, w11, w0
     x15 = (x15 >> 8) & 0xff // ubfx w15, w15, #8, #8
     x9 = (0xb9) // mov w9, #0xb9
+    if m.captureR1 { m.r1Idx[1] = byte(x21) }
     x21 = (ld4(framePtr, x25 - frameBase + 0 + (x21 << 2))) // ldr w21, [x25, w21, uxtw #2]
     x5 = ((x5 ^ x26)) & 0xffffffff // eor w5, w5, w26
     x15 = ((x15 ^ x9)) & 0xffffffff // eor w15, w15, w9
@@ -2197,10 +2207,12 @@ func arm64Block(m *arm64Mem) {
     x7 = (0x98) // mov w7, #0x98
     x8 = (x8 >> 8) & 0xff // ubfx w8, w8, #8, #8
     x9 = (0x9c) // mov w9, #0x9c
+    if m.captureR1 { m.r1Idx[14] = byte(x15); m.r1Idx[3] = byte(x19) }
     x15 = (ld4(framePtr, x1 - frameBase + 0 + (x15 << 2))) // ldr w15, [x1, w15, uxtw #2]
     x19 = (ld4(framePtr, x23 - frameBase + 0 + (x19 << 2))) // ldr w19, [x23, x19, lsl #2]
     x17 = ((x17 ^ x7)) & 0xffffffff // eor w17, w17, w7
     x8 = ((x8 ^ x9)) & 0xffffffff // eor w8, w8, w9
+    if m.captureR1 { m.r1Idx[11] = byte(x5); m.r1Idx[6] = byte(x8); m.r1Idx[10] = byte(x17) }
     x5 = (ld4(framePtr, x23 - frameBase + 0 + (x5 << 2))) // ldr w5, [x23, x5, lsl #2]
     x8 = (ld4(framePtr, x1 - frameBase + 0 + (x8 << 2))) // ldr w8, [x1, w8, uxtw #2]
     x17 = (ld4(framePtr, x1 - frameBase + 0 + (x17 << 2))) // ldr w17, [x1, w17, uxtw #2]
