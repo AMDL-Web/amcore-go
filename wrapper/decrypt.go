@@ -108,6 +108,7 @@ func (c *Client) UsesDecryptSample(ctx context.Context) bool {
 	if err != nil {
 		return false
 	}
+	c.observeKeyEpochs(body)
 	if body.Capabilities == nil {
 		c.recordStatusCapabilities(body)
 		// Only cache legacy /key mode once at least one account is ready; while

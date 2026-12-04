@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
@@ -84,6 +85,9 @@ type Config struct {
 	// MaxParallelDecrypts bounds concurrent goroutines inside sample decryption
 	// (defaults to runtime.GOMAXPROCS(0)).
 	MaxParallelDecrypts int
+	// DataLimit bounds concurrent /lyrics, /webplayback, and /license requests
+	// (defaults to [DefaultDataLimit]).
+	DataLimit int
 }
 
 // LoginResult is the outcome of [Client.StartLogin] or [Client.SubmitTwoStepCode].
@@ -122,6 +126,7 @@ type Instance struct {
 	Name         string        `json:"name"`
 	Ready        bool          `json:"ready"`
 	Degraded     bool          `json:"degraded,omitempty"`
+	KeyEpoch     uint64        `json:"keyEpoch,omitempty"`
 	Capabilities *Capabilities `json:"capabilities,omitempty"`
 }
 
@@ -185,9 +190,14 @@ type Client struct {
 	tokenSupport atomic.Int32
 	// decryptMode caches whether the wrapper requires POST /decrypt-sample:
 	// 0 = unknown, 1 = /key templates supported, 2 = /decrypt-sample only.
-	decryptMode  atomic.Int32
-	compactKey   atomic.Bool
-	lastKeyEpoch atomic.Uint64
+	decryptMode atomic.Int32
+	compactKey  atomic.Bool
+
+	// epochMu guards lastKeyEpoch and instanceEpochs, used to drop cached
+	// FairPlay templates when a native-lite backend rotates its playback lease.
+	epochMu        sync.Mutex
+	lastKeyEpoch   uint64
+	instanceEpochs map[string]uint64
 
 	logins     loginBook
 	token      func() string
@@ -255,13 +265,18 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 	if decrypts <= 0 {
 		decrypts = runtime.GOMAXPROCS(0)
 	}
+	dataLimit := cfg.DataLimit
+	if dataLimit <= 0 {
+		dataLimit = DefaultDataLimit
+	}
+	connLimit := dataLimit + DefaultPlaybackLimit + 1
 
 	life, shutdown := context.WithCancel(context.Background())
 	c := &Client{
 		base:          base,
 		timeout:       timeout,
 		loginTimeout:  loginTimeout,
-		dataLimit:     newSemaphore(DefaultDataLimit),
+		dataLimit:     newSemaphore(dataLimit),
 		playbackLimit: newSemaphore(DefaultPlaybackLimit),
 		manifestLimit: newSemaphore(DefaultManifestLimit),
 		parse:         parseFairPlayTemplate,
@@ -294,8 +309,8 @@ func NewClient(cfg Config, options ...ClientOption) (*Client, error) {
 	} else {
 		transport := http.DefaultTransport.(*http.Transport).Clone()
 		transport.TLSClientConfig = &tls.Config{MinVersion: tls.VersionTLS12}
-		transport.MaxConnsPerHost = DefaultConnectionLimit
-		transport.MaxIdleConnsPerHost = DefaultConnectionLimit
+		transport.MaxConnsPerHost = connLimit
+		transport.MaxIdleConnsPerHost = connLimit
 		transport.IdleConnTimeout = DefaultIdleConnTimeout
 		baseTransport = transport
 	}
@@ -499,13 +514,55 @@ func (c *Client) recordStatusCapabilities(body statusBody) {
 	}
 }
 
-func (c *Client) observeKeyEpoch(epoch uint64) {
-	if epoch == 0 {
-		return
-	}
-	prev := c.lastKeyEpoch.Swap(epoch)
-	if prev != 0 && prev != epoch && c.templates != nil {
+// ClearTemplates drops all cached in-memory FairPlay key templates, including
+// the pinned prefetch template, so later decryptions fetch fresh templates from
+// the wrapper. Any in-flight fetch started before ClearTemplates will not
+// populate the cleared cache when it completes.
+func (c *Client) ClearTemplates() {
+	if c.templates != nil {
 		c.templates.clear()
+	}
+}
+
+// observeKeyEpochs clears cached FairPlay templates whenever a native-lite
+// wrapper (or any managed instance in a multi-account status reply) reports a
+// changed non-zero keyEpoch after a lease rotation or restart.
+func (c *Client) observeKeyEpochs(body statusBody) {
+	changed := false
+	c.epochMu.Lock()
+	if body.KeyEpoch != 0 {
+		if c.lastKeyEpoch != 0 && c.lastKeyEpoch != body.KeyEpoch {
+			changed = true
+		}
+		c.lastKeyEpoch = body.KeyEpoch
+	}
+	if body.Instances != nil {
+		seen := make(map[string]struct{}, len(*body.Instances))
+		for _, in := range *body.Instances {
+			if in.ID == "" {
+				continue
+			}
+			seen[in.ID] = struct{}{}
+			if in.KeyEpoch == 0 {
+				continue
+			}
+			if c.instanceEpochs == nil {
+				c.instanceEpochs = make(map[string]uint64, len(*body.Instances))
+			}
+			if prev := c.instanceEpochs[in.ID]; prev != 0 && prev != in.KeyEpoch {
+				changed = true
+			}
+			c.instanceEpochs[in.ID] = in.KeyEpoch
+		}
+		for id := range c.instanceEpochs {
+			if _, ok := seen[id]; !ok {
+				delete(c.instanceEpochs, id)
+			}
+		}
+	}
+	c.epochMu.Unlock()
+	if changed {
+		c.ClearTemplates()
 	}
 }
 
@@ -517,7 +574,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 		return Status{}, err
 	}
 	c.recordStatusCapabilities(body)
-	c.observeKeyEpoch(body.KeyEpoch)
+	c.observeKeyEpochs(body)
 	status := Status{
 		Ready:          true,
 		LoggedIn:       len(body.Regions) > 0,
