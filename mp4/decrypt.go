@@ -22,6 +22,66 @@ import (
 // fail [StreamOptions.Check] even after requesting a fresh key.
 var ErrPlausibilityFailed = errors.New("mp4: decrypted samples failed plausibility check")
 
+// Pooled bufio readers/writers and payload buffers avoid per-stream heap churn.
+const (
+	streamBufSize      = 256 << 10
+	maxPooledSlabBytes = 2 << 20
+)
+
+var (
+	bufioReaderPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(nil, streamBufSize) },
+	}
+	bufioWriterPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(nil, streamBufSize) },
+	}
+	payloadSlabPool = sync.Pool{}
+)
+
+func acquirePayloadSlab() []byte {
+	if p, ok := payloadSlabPool.Get().(*[]byte); ok {
+		return (*p)[:0]
+	}
+	return nil
+}
+
+func releasePayloadSlab(b []byte) {
+	if cap(b) > 0 && cap(b) <= maxPooledSlabBytes {
+		b = b[:0]
+		payloadSlabPool.Put(&b)
+	}
+}
+
+func acquireBufioReader(r io.Reader) (*bufio.Reader, func()) {
+	if br, ok := r.(*bufio.Reader); ok && br.Size() >= 64<<10 {
+		return br, func() {}
+	}
+	br := bufioReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	return br, func() {
+		br.Reset(nil)
+		bufioReaderPool.Put(br)
+	}
+}
+
+func acquireBufioWriter(w io.Writer) (*bufio.Writer, func()) {
+	bw := bufioWriterPool.Get().(*bufio.Writer)
+	bw.Reset(w)
+	return bw, func() {
+		bw.Reset(nil)
+		bufioWriterPool.Put(bw)
+	}
+}
+
+// fastPathDecrypter is optionally implemented by hardware-accelerated
+// SampleDecrypters (such as AES-NI/VAES/ARMv8-Crypto FairPlay and CENC).
+// For fast decrypters, small batches run inline without goroutine fan-out.
+type fastPathDecrypter interface {
+	FastPath() bool
+}
+
+const fastParallelMinBytes = 1 << 20
+
 // SampleEncryption carries the per-sample encryption parameters from a
 // fragment's senc box (or tenc constant IV fallback). FairPlay CBCS decrypters
 // ignore it; Widevine CENC decrypters use IV and SubSamples.
@@ -57,6 +117,9 @@ type CENCDecrypter struct {
 	block     cipher.Block
 	defaultIV []byte
 }
+
+// FastPath reports that CENCDecrypter uses hardware-accelerated AES-CTR.
+func (d *CENCDecrypter) FastPath() bool { return true }
 
 // NewCENCDecrypter creates a CENC AES-CTR [SampleDecrypter] for key (typically
 // a 16-byte Widevine content key).
@@ -122,15 +185,24 @@ func (d *CENCDecrypter) DecryptSample(sample []byte, enc SampleEncryption) error
 // FairPlayDecrypter adapts a FairPlay sample decrypter (such as
 // *fairplay.Template or wrapper.SampleDecrypter) to [SampleDecrypter].
 type FairPlayDecrypter struct {
-	dec interface{ DecryptSample([]byte) }
+	dec      interface{ DecryptSample([]byte) }
+	fastPath bool
 }
+
+// FastPath reports whether the wrapped FairPlay decrypter runs on the verified
+// hardware AES-128-CBC fast path.
+func (d *FairPlayDecrypter) FastPath() bool { return d.fastPath }
 
 // NewFairPlayDecrypter wraps dec as a [SampleDecrypter].
 func NewFairPlayDecrypter(dec interface{ DecryptSample([]byte) }) (*FairPlayDecrypter, error) {
 	if dec == nil {
 		return nil, errors.New("mp4: nil FairPlay decrypter")
 	}
-	return &FairPlayDecrypter{dec: dec}, nil
+	fp := false
+	if f, ok := dec.(fastPathDecrypter); ok {
+		fp = f.FastPath()
+	}
+	return &FairPlayDecrypter{dec: dec, fastPath: fp}, nil
 }
 
 // DecryptSample decrypts sample in place using the FairPlay template.
@@ -193,7 +265,8 @@ func DecryptStream(ctx context.Context, r io.Reader, w io.Writer, keyOf KeySourc
 	if keyOf == nil {
 		return errors.New("mp4: nil KeySource")
 	}
-	br := bufio.NewReaderSize(r, 1<<20)
+	br, releaseReader := acquireBufioReader(r)
+	defer releaseReader()
 
 	init, offset, err := ReadInitSegment(br, 0)
 	if err != nil {
@@ -219,8 +292,8 @@ func DecryptStream(ctx context.Context, r io.Reader, w io.Writer, keyOf KeySourc
 		keyOf:   keyOf,
 		check:   opts.Check,
 		workers: opts.Workers,
-		decs:    make(map[int]SampleDecrypter),
-		checked: make(map[int]bool),
+		decs:    make(map[int]SampleDecrypter, 2),
+		checked: make(map[int]bool, 2),
 	}
 
 	switch opts.Mode {
@@ -267,9 +340,16 @@ func (s *streamDecryptState) decryptBatch(desc int, samples [][]byte, encs []Sam
 	if s.check == nil || s.checked[desc] {
 		return DecryptSamples(dec, samples, encs, s.workers)
 	}
-	backup := make([][]byte, len(samples))
-	for i, d := range samples {
-		backup[i] = bytes.Clone(d)
+	// Back up ciphertext into a single contiguous slice instead of N small clones.
+	total := 0
+	for _, d := range samples {
+		total += len(d)
+	}
+	backupSlab := make([]byte, total)
+	pos := 0
+	for _, d := range samples {
+		copy(backupSlab[pos:], d)
+		pos += len(d)
 	}
 	if err := DecryptSamples(dec, samples, encs, s.workers); err != nil {
 		return err
@@ -282,8 +362,10 @@ func (s *streamDecryptState) decryptBatch(desc int, samples [][]byte, encs []Sam
 		if fresh == nil {
 			return fmt.Errorf("mp4: nil refreshed decrypter for sample description %d", desc)
 		}
+		pos = 0
 		for i := range samples {
-			copy(samples[i], backup[i])
+			copy(samples[i], backupSlab[pos:pos+len(samples[i])])
+			pos += len(samples[i])
 		}
 		if err := DecryptSamples(fresh, samples, encs, s.workers); err != nil {
 			return err
@@ -297,6 +379,25 @@ func (s *streamDecryptState) decryptBatch(desc int, samples [][]byte, encs []Sam
 	return nil
 }
 
+func decodeSmallBox(br *bufio.Reader, hdr mp4ff.BoxHeader, offset uint64, scratch *[]byte) (mp4ff.Box, error) {
+	if hdr.Size < uint64(hdr.Hdrlen) {
+		return nil, fmt.Errorf("mp4: invalid box %s size %d", hdr.Name, hdr.Size)
+	}
+	need := int(hdr.Size)
+	buf := *scratch
+	if cap(buf) < need {
+		buf = make([]byte, need)
+		*scratch = buf
+	} else {
+		buf = buf[:need]
+	}
+	writeBoxHeader(buf, hdr)
+	if _, err := io.ReadFull(br, buf[hdr.Hdrlen:need]); err != nil {
+		return nil, err
+	}
+	return mp4ff.DecodeBox(offset, bytes.NewReader(buf))
+}
+
 func decryptStreamPassthrough(
 	ctx context.Context,
 	br *bufio.Reader,
@@ -308,7 +409,9 @@ func decryptStreamPassthrough(
 	state *streamDecryptState,
 	opts StreamOptions,
 ) error {
-	bw := bufio.NewWriterSize(w, 1<<20)
+	bw, releaseWriter := acquireBufioWriter(w)
+	defer releaseWriter()
+
 	if err := init.Encode(bw); err != nil {
 		return fmt.Errorf("mp4: encode init segment: %w", err)
 	}
@@ -319,63 +422,220 @@ func decryptStreamPassthrough(
 		opts.OnFlush()
 	}
 
-	fragCount := 0
+	var (
+		fragCount  int
+		moof       *mp4ff.MoofBox
+		moofOffset uint64
+		moofSize   uint64
+		extraBoxes []mp4ff.Box
+		boxScratch []byte
+		mdatBuf    = acquirePayloadSlab()
+		sampleData [][]byte
+		encsBuf    []SampleEncryption
+		hdrBuf     [16]byte
+	)
+	defer func() { releasePayloadSlab(mdatBuf) }()
+
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		frag, nextOffset, err := ReadNextFragment(br, offset)
+		hdr, err := mp4ff.DecodeHeader(br)
+		if errors.Is(err, io.EOF) {
+			break
+		}
 		if err != nil {
 			return fmt.Errorf("mp4: read fragment: %w", err)
 		}
-		offset = nextOffset
-		if frag == nil {
-			break
+		if hdr.Size < uint64(hdr.Hdrlen) {
+			return fmt.Errorf("mp4: invalid box %s size %d", hdr.Name, hdr.Size)
 		}
-		if err := parseMoofSenc(frag.Moof, encInfo); err != nil {
-			return err
-		}
-		full, err := frag.GetFullSamples(trex)
-		if err != nil {
-			return fmt.Errorf("mp4: get fragment samples: %w", err)
-		}
-
-		desc := encInfo.DefaultSampleDescIndex
-		if len(frag.Moof.Trafs) > 0 && frag.Moof.Trafs[0].Tfhd != nil && frag.Moof.Trafs[0].Tfhd.HasSampleDescriptionIndex() {
-			desc = int(frag.Moof.Trafs[0].Tfhd.SampleDescriptionIndex)
-		}
-
-		sampleData := make([][]byte, len(full))
-		for i := range full {
-			sampleData[i] = full[i].Data
-		}
-		encs, encrypted, err := extractFragmentEncryption(frag.Moof, len(full), encInfo)
-		if err != nil {
-			return fmt.Errorf("mp4: fragment %d encryption metadata: %w", fragCount, err)
-		}
-		if encrypted {
-			if err := state.decryptBatch(desc, sampleData, encs); err != nil {
+		payload := hdr.Size - uint64(hdr.Hdrlen)
+		switch hdr.Name {
+		case "moof":
+			box, err := decodeSmallBox(br, hdr, offset, &boxScratch)
+			if err != nil {
+				return fmt.Errorf("mp4: read fragment: %w", err)
+			}
+			moof = box.(*mp4ff.MoofBox)
+			moofOffset = offset
+			moofSize = hdr.Size
+			offset += hdr.Size
+		case "emsg", "prft":
+			box, err := decodeSmallBox(br, hdr, offset, &boxScratch)
+			if err != nil {
+				return fmt.Errorf("mp4: read fragment: %w", err)
+			}
+			extraBoxes = append(extraBoxes, box)
+			offset += hdr.Size
+		case "mdat":
+			mdatOffset := offset
+			offset += hdr.Size
+			if moof == nil {
+				return fmt.Errorf("mp4: mdat box without preceding moof (ends @ offset %d)", offset)
+			}
+			if cap(mdatBuf) < int(payload) {
+				mdatBuf = make([]byte, payload)
+			} else {
+				mdatBuf = mdatBuf[:payload]
+			}
+			if _, err := io.ReadFull(br, mdatBuf); err != nil {
+				return fmt.Errorf("mp4: read fragment: %w", err)
+			}
+			if err := parseMoofSenc(moof, encInfo); err != nil {
 				return err
 			}
-		}
-		if err := EncodeDecryptedFragment(bw, fragCount, frag, sampleData); err != nil {
-			return err
-		}
-		if opts.OnFlush != nil {
-			if err := bw.Flush(); err != nil {
-				return err
+
+			desc := encInfo.DefaultSampleDescIndex
+			if len(moof.Trafs) > 0 && moof.Trafs[0].Tfhd != nil && moof.Trafs[0].Tfhd.HasSampleDescriptionIndex() {
+				desc = int(moof.Trafs[0].Tfhd.SampleDescriptionIndex)
 			}
-			opts.OnFlush()
-		}
-		fragCount++
-		if opts.OnProgress != nil {
-			opts.OnProgress(offset)
+
+			fastOK := false
+			if len(moof.Trafs) == 1 && mdatOffset == moofOffset+moofSize {
+				traf := moof.Trafs[0]
+				if traf.Tfhd != nil && !traf.Tfhd.HasBaseDataOffset() && traf.Tfhd.DefaultBaseIfMoof() {
+					sampleData, fastOK = sliceFragmentSamples(traf, trex, moofSize+uint64(hdr.Hdrlen), mdatBuf, sampleData[:0])
+				}
+			}
+
+			if fastOK {
+				encs, encrypted, err := extractFragmentEncryptionInto(moof, len(sampleData), encInfo, encsBuf[:0])
+				if err != nil {
+					return fmt.Errorf("mp4: fragment %d encryption metadata: %w", fragCount, err)
+				}
+				encsBuf = encs
+				if encrypted {
+					if err := state.decryptBatch(desc, sampleData, encs); err != nil {
+						return err
+					}
+				}
+				if err := stripMoofEncryption(fragCount, moof); err != nil {
+					return err
+				}
+				for _, b := range extraBoxes {
+					if err := b.Encode(bw); err != nil {
+						return fmt.Errorf("mp4: encode fragment %d: %w", fragCount, err)
+					}
+				}
+				if err := moof.Encode(bw); err != nil {
+					return fmt.Errorf("mp4: encode fragment %d: %w", fragCount, err)
+				}
+				writeBoxHeader(hdrBuf[:], hdr)
+				if _, err := bw.Write(hdrBuf[:hdr.Hdrlen]); err != nil {
+					return fmt.Errorf("mp4: encode fragment %d: %w", fragCount, err)
+				}
+				if _, err := bw.Write(mdatBuf); err != nil {
+					return fmt.Errorf("mp4: encode fragment %d: %w", fragCount, err)
+				}
+			} else {
+				// Fallback for multi-track or explicit base_data_offset fragments.
+				frag := mp4ff.NewFragment()
+				for _, b := range extraBoxes {
+					frag.AddChild(b)
+				}
+				frag.AddChild(moof)
+				mdat := &mp4ff.MdatBox{StartPos: mdatOffset, Data: mdatBuf}
+				frag.AddChild(mdat)
+				full, err := frag.GetFullSamples(trex)
+				if err != nil {
+					return fmt.Errorf("mp4: get fragment samples: %w", err)
+				}
+				sampleData = sampleData[:0]
+				for i := range full {
+					sampleData = append(sampleData, full[i].Data)
+				}
+				encs, encrypted, err := extractFragmentEncryptionInto(moof, len(sampleData), encInfo, encsBuf[:0])
+				if err != nil {
+					return fmt.Errorf("mp4: fragment %d encryption metadata: %w", fragCount, err)
+				}
+				encsBuf = encs
+				if encrypted {
+					if err := state.decryptBatch(desc, sampleData, encs); err != nil {
+						return err
+					}
+				}
+				if err := EncodeDecryptedFragment(bw, fragCount, frag, sampleData); err != nil {
+					return err
+				}
+			}
+
+			moof = nil
+			extraBoxes = extraBoxes[:0]
+			if opts.OnFlush != nil {
+				if err := bw.Flush(); err != nil {
+					return err
+				}
+				opts.OnFlush()
+			}
+			fragCount++
+			if opts.OnProgress != nil {
+				opts.OnProgress(offset)
+			}
+		default:
+			if _, err := io.CopyN(io.Discard, br, int64(payload)); err != nil {
+				return fmt.Errorf("mp4: read fragment: %w", err)
+			}
+			offset += hdr.Size
 		}
 	}
 	if fragCount == 0 {
 		return errors.New("mp4: no fragments extracted from media")
 	}
 	return bw.Flush()
+}
+
+// sliceFragmentSamples extracts in-place sample slices directly from mdatBuf
+// for a single-track moof-relative fragment without allocating FullSamples.
+func sliceFragmentSamples(traf *mp4ff.TrafBox, trex *mp4ff.TrexBox, start uint64, mdatBuf []byte, dst [][]byte) ([][]byte, bool) {
+	payload := uint64(len(mdatBuf))
+	var at uint64
+	for _, trun := range traf.Truns {
+		trun.AddSampleDefaultValues(traf.Tfhd, trex)
+		if trun.HasDataOffset() {
+			if trun.DataOffset < 0 {
+				return nil, false
+			}
+			off := uint64(int64(trun.DataOffset))
+			if off < start {
+				return nil, false
+			}
+			at = off - start
+		}
+		for _, s := range trun.GetSamples() {
+			end := at + uint64(s.Size)
+			if end > payload {
+				return nil, false
+			}
+			dst = append(dst, mdatBuf[at:end])
+			at = end
+		}
+	}
+	return dst, true
+}
+
+func stripMoofEncryption(fi int, moof *mp4ff.MoofBox) error {
+	var bytesRemoved uint64
+	for _, traf := range moof.Trafs {
+		bytesRemoved += traf.RemoveEncryptionBoxes()
+		if traf.Tfhd != nil && traf.Tfhd.HasSampleDescriptionIndex() {
+			traf.Tfhd.SampleDescriptionIndex = 1
+		}
+	}
+	_, psshRemoved := moof.RemovePsshs()
+	bytesRemoved += psshRemoved
+	if bytesRemoved > math.MaxInt32 {
+		return fmt.Errorf("mp4: fragment %d removed too many bytes for trun.data_offset adjustment: %d", fi, bytesRemoved)
+	}
+	removed := int32(bytesRemoved)
+	for _, traf := range moof.Trafs {
+		for _, trun := range traf.Truns {
+			if trun.HasDataOffset() {
+				trun.DataOffset -= removed
+			}
+		}
+	}
+	return nil
 }
 
 func decryptStreamRefragment(
@@ -389,8 +649,14 @@ func decryptStreamRefragment(
 	state *streamDecryptState,
 	opts StreamOptions,
 ) error {
-	if err := init.Encode(w); err != nil {
+	bw, releaseWriter := acquireBufioWriter(w)
+	defer releaseWriter()
+
+	if err := init.Encode(bw); err != nil {
 		return fmt.Errorf("mp4: encode init segment: %w", err)
+	}
+	if err := bw.Flush(); err != nil {
+		return err
 	}
 	if opts.OnFlush != nil {
 		opts.OnFlush()
@@ -408,16 +674,21 @@ func decryptStreamRefragment(
 
 	out := &refragmenter{
 		ctx:     ctx,
-		w:       w,
+		bw:      bw,
 		flush:   opts.OnFlush,
 		trackID: encInfo.TrackID,
 		every:   every,
 		state:   state,
 		encInfo: encInfo,
+		slab:    acquirePayloadSlab(),
 	}
+	defer func() { releasePayloadSlab(out.slab) }()
 
-	var moof *mp4ff.MoofBox
-	var moofSize uint64
+	var (
+		moof       *mp4ff.MoofBox
+		moofSize   uint64
+		boxScratch []byte
+	)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -427,7 +698,7 @@ func decryptStreamRefragment(
 			if out.seq == 0 {
 				return errors.New("mp4: media has no samples")
 			}
-			return nil
+			return bw.Flush()
 		}
 		if err != nil {
 			return err
@@ -438,7 +709,7 @@ func decryptStreamRefragment(
 		payload := hdr.Size - uint64(hdr.Hdrlen)
 		switch hdr.Name {
 		case "moof":
-			box, err := mp4ff.DecodeBox(0, io.MultiReader(bytes.NewReader(boxHeaderBytes(hdr)), io.LimitReader(br, int64(payload))))
+			box, err := decodeSmallBox(br, hdr, offset, &boxScratch)
 			if err != nil {
 				return fmt.Errorf("mp4: decode moof: %w", err)
 			}
@@ -468,15 +739,27 @@ func decryptStreamRefragment(
 	}
 }
 
+type sampleSpan struct {
+	sample     mp4ff.Sample
+	decodeTime uint64
+	off        int
+	size       int
+}
+
 type refragmenter struct {
-	ctx     context.Context
-	w       io.Writer
-	flush   func()
-	trackID uint32
-	every   uint64
-	seq     uint32
-	state   *streamDecryptState
-	encInfo InitEncryption
+	ctx        context.Context
+	bw         *bufio.Writer
+	flush      func()
+	trackID    uint32
+	every      uint64
+	seq        uint32
+	state      *streamDecryptState
+	encInfo    InitEncryption
+	slab       []byte
+	spans      []sampleSpan
+	sampleData [][]byte
+	encs       []SampleEncryption
+	moofBuf    []byte
 }
 
 func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, hdr mp4ff.BoxHeader, trex *mp4ff.TrexBox) error {
@@ -518,10 +801,12 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 	payload := hdr.Size - uint64(hdr.Hdrlen)
 	start := moofSize + uint64(hdr.Hdrlen)
 	var at uint64
-	var batch []mp4ff.FullSample
-	var encs []SampleEncryption
 	var batchDur uint64
 	sampleIdx := 0
+
+	f.slab = f.slab[:0]
+	f.spans = f.spans[:0]
+	f.encs = f.encs[:0]
 
 	for _, trun := range traf.Truns {
 		trun.AddSampleDefaultValues(traf.Tfhd, trex)
@@ -542,12 +827,22 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 			if at+uint64(s.Size) > payload {
 				return errors.New("mp4: sample runs past end of mdat")
 			}
-			data := make([]byte, s.Size)
-			if _, err := io.ReadFull(r, data); err != nil {
+			sz := int(s.Size)
+			spanOff := len(f.slab)
+			need := spanOff + sz
+			if cap(f.slab) < need {
+				newCap := max(cap(f.slab)*2, need, 128<<10)
+				grown := make([]byte, need, newCap)
+				copy(grown, f.slab)
+				f.slab = grown
+			} else {
+				f.slab = f.slab[:need]
+			}
+			if _, err := io.ReadFull(r, f.slab[spanOff:need]); err != nil {
 				return err
 			}
 			at += uint64(s.Size)
-			batch = append(batch, mp4ff.FullSample{Sample: s, DecodeTime: t, Data: data})
+			f.spans = append(f.spans, sampleSpan{sample: s, decodeTime: t, off: spanOff, size: sz})
 			if senc != nil {
 				if sampleIdx >= len(senc.IVs) {
 					return errors.New("mp4: more samples than senc IV entries")
@@ -559,56 +854,173 @@ func (f *refragmenter) mdat(r io.Reader, moof *mp4ff.MoofBox, moofSize uint64, h
 				if len(senc.SubSamples) > sampleIdx {
 					e.SubSamples = senc.SubSamples[sampleIdx]
 				}
-				encs = append(encs, e)
+				f.encs = append(f.encs, e)
 			} else if useDefaultIV {
-				encs = append(encs, SampleEncryption{IV: f.encInfo.DefaultConstantIV})
+				f.encs = append(f.encs, SampleEncryption{IV: f.encInfo.DefaultConstantIV})
 			}
 			sampleIdx++
 			t += uint64(s.Dur)
 			batchDur += uint64(s.Dur)
 			if batchDur >= f.every {
-				if err := f.emit(desc, batch, encs, encrypted); err != nil {
+				if err := f.emit(desc, encrypted); err != nil {
 					return err
 				}
-				batch, encs, batchDur = batch[:0], encs[:0], 0
+				f.slab, f.spans, f.encs, batchDur = f.slab[:0], f.spans[:0], f.encs[:0], 0
 			}
 		}
 	}
-	if len(batch) > 0 {
-		if err := f.emit(desc, batch, encs, encrypted); err != nil {
+	if len(f.spans) > 0 {
+		if err := f.emit(desc, encrypted); err != nil {
 			return err
 		}
+		f.slab, f.spans, f.encs = f.slab[:0], f.spans[:0], f.encs[:0]
 	}
 	_, err := io.CopyN(io.Discard, r, int64(payload-at))
 	return err
 }
 
-func (f *refragmenter) emit(desc int, samples []mp4ff.FullSample, encs []SampleEncryption, encrypted bool) error {
+func (f *refragmenter) emit(desc int, encrypted bool) error {
 	if err := f.ctx.Err(); err != nil {
 		return err
 	}
 	if encrypted {
-		data := make([][]byte, len(samples))
-		for i := range samples {
-			data[i] = samples[i].Data
+		f.sampleData = f.sampleData[:0]
+		for _, sp := range f.spans {
+			f.sampleData = append(f.sampleData, f.slab[sp.off:sp.off+sp.size])
 		}
-		if err := f.state.decryptBatch(desc, data, encs); err != nil {
+		if err := f.state.decryptBatch(desc, f.sampleData, f.encs); err != nil {
 			return err
 		}
 	}
 	f.seq++
-	frag, err := mp4ff.CreateFragment(f.seq, f.trackID)
-	if err != nil {
-		return err
-	}
-	frag.AddFullSamples(samples)
-	if err := frag.Encode(f.w); err != nil {
+	if err := f.encodeChunk(); err != nil {
 		return err
 	}
 	if f.flush != nil {
+		if err := f.bw.Flush(); err != nil {
+			return err
+		}
 		f.flush()
 	}
 	return nil
+}
+
+// encodeChunk writes one ISO BMFF moof+mdat fragment directly to f.bw without
+// allocating intermediate mp4ff.Fragment trees or copying sample payloads.
+func (f *refragmenter) encodeChunk() error {
+	n := len(f.spans)
+	hasCto := false
+	negCto := false
+	for i := range n {
+		cto := f.spans[i].sample.CompositionTimeOffset
+		if cto != 0 {
+			hasCto = true
+			if cto < 0 {
+				negCto = true
+			}
+		}
+	}
+
+	const (
+		mfhdSize = 16
+		tfhdSize = 16
+		tfdtSize = 20
+	)
+	entrySize := 12
+	trunFlags := uint32(0x000001 | 0x000100 | 0x000200 | 0x000400) // data_offset | dur | size | flags
+	if hasCto {
+		entrySize = 16
+		trunFlags |= 0x000800 // sample_composition_time_offset
+	}
+	trunSize := 20 + n*entrySize
+	trafSize := 8 + tfhdSize + tfdtSize + trunSize
+	moofSize := 8 + mfhdSize + trafSize
+
+	mdatHdrLen := 8
+	mdatTotal := uint64(8) + uint64(len(f.slab))
+	if mdatTotal > math.MaxUint32 {
+		mdatHdrLen = 16
+		mdatTotal = uint64(16) + uint64(len(f.slab))
+	}
+
+	need := moofSize + mdatHdrLen
+	if cap(f.moofBuf) < need {
+		f.moofBuf = make([]byte, need)
+	} else {
+		f.moofBuf = f.moofBuf[:need]
+	}
+	b := f.moofBuf
+	pos := 0
+
+	// moof header
+	binary.BigEndian.PutUint32(b[pos:], uint32(moofSize))
+	copy(b[pos+4:], "moof")
+	pos += 8
+
+	// mfhd (16 bytes)
+	binary.BigEndian.PutUint32(b[pos:], mfhdSize)
+	copy(b[pos+4:], "mfhd")
+	binary.BigEndian.PutUint32(b[pos+8:], 0)
+	binary.BigEndian.PutUint32(b[pos+12:], f.seq)
+	pos += mfhdSize
+
+	// traf header
+	binary.BigEndian.PutUint32(b[pos:], uint32(trafSize))
+	copy(b[pos+4:], "traf")
+	pos += 8
+
+	// tfhd (16 bytes, flags = default-base-is-moof)
+	binary.BigEndian.PutUint32(b[pos:], tfhdSize)
+	copy(b[pos+4:], "tfhd")
+	binary.BigEndian.PutUint32(b[pos+8:], 0x00020000)
+	binary.BigEndian.PutUint32(b[pos+12:], f.trackID)
+	pos += tfhdSize
+
+	// tfdt (20 bytes, version 1, 64-bit baseMediaDecodeTime)
+	binary.BigEndian.PutUint32(b[pos:], tfdtSize)
+	copy(b[pos+4:], "tfdt")
+	binary.BigEndian.PutUint32(b[pos+8:], 0x01000000)
+	binary.BigEndian.PutUint64(b[pos+12:], f.spans[0].decodeTime)
+	pos += tfdtSize
+
+	// trun
+	binary.BigEndian.PutUint32(b[pos:], uint32(trunSize))
+	copy(b[pos+4:], "trun")
+	verFlags := trunFlags
+	if negCto {
+		verFlags |= 0x01000000 // version 1 for signed cto
+	}
+	binary.BigEndian.PutUint32(b[pos+8:], verFlags)
+	binary.BigEndian.PutUint32(b[pos+12:], uint32(n))
+	binary.BigEndian.PutUint32(b[pos+16:], uint32(moofSize+mdatHdrLen))
+	pos += 20
+	for i := range n {
+		s := f.spans[i].sample
+		binary.BigEndian.PutUint32(b[pos:], s.Dur)
+		binary.BigEndian.PutUint32(b[pos+4:], s.Size)
+		binary.BigEndian.PutUint32(b[pos+8:], s.Flags)
+		pos += 12
+		if hasCto {
+			binary.BigEndian.PutUint32(b[pos:], uint32(s.CompositionTimeOffset))
+			pos += 4
+		}
+	}
+
+	// mdat header
+	if mdatHdrLen == 8 {
+		binary.BigEndian.PutUint32(b[pos:], uint32(mdatTotal))
+		copy(b[pos+4:], "mdat")
+	} else {
+		binary.BigEndian.PutUint32(b[pos:], 1)
+		copy(b[pos+4:], "mdat")
+		binary.BigEndian.PutUint64(b[pos+8:], mdatTotal)
+	}
+
+	if _, err := f.bw.Write(b); err != nil {
+		return err
+	}
+	_, err := f.bw.Write(f.slab)
+	return err
 }
 
 // EncodeDecryptedFragment replaces frag's mdat payload with decrypted sample
@@ -622,25 +1034,8 @@ func EncodeDecryptedFragment(w io.Writer, fi int, frag *mp4ff.Fragment, decrypte
 	frag.Mdat.Data = nil
 	frag.Mdat.DataParts = decrypted
 
-	var bytesRemoved uint64
-	for _, traf := range frag.Moof.Trafs {
-		bytesRemoved += traf.RemoveEncryptionBoxes()
-		if traf.Tfhd != nil && traf.Tfhd.HasSampleDescriptionIndex() {
-			traf.Tfhd.SampleDescriptionIndex = 1
-		}
-	}
-	_, psshRemoved := frag.Moof.RemovePsshs()
-	bytesRemoved += psshRemoved
-	if bytesRemoved > math.MaxInt32 {
-		return fmt.Errorf("mp4: fragment %d removed too many bytes for trun.data_offset adjustment: %d", fi, bytesRemoved)
-	}
-	removed := int32(bytesRemoved)
-	for _, traf := range frag.Moof.Trafs {
-		for _, trun := range traf.Truns {
-			if trun.HasDataOffset() {
-				trun.DataOffset -= removed
-			}
-		}
+	if err := stripMoofEncryption(fi, frag.Moof); err != nil {
+		return err
 	}
 	if err := frag.Encode(w); err != nil {
 		return fmt.Errorf("mp4: encode fragment %d: %w", fi, err)
@@ -655,18 +1050,33 @@ func DecryptSamples(dec SampleDecrypter, samples [][]byte, encs []SampleEncrypti
 	if len(encs) > 0 && len(encs) != len(samples) {
 		return fmt.Errorf("mp4: %d samples but %d senc entries", len(samples), len(encs))
 	}
-	encAt := func(i int) SampleEncryption {
-		if len(encs) == 0 {
-			return SampleEncryption{}
-		}
-		return encs[i]
-	}
 	if workers <= 0 {
 		workers = min(runtime.NumCPU(), 4)
 	}
-	if workers <= 1 || len(samples) < workers*4 {
+	inline := workers <= 1 || len(samples) < workers*4
+	if !inline {
+		if fp, ok := dec.(fastPathDecrypter); ok && fp.FastPath() {
+			total := 0
+			for _, s := range samples {
+				total += len(s)
+			}
+			if total < fastParallelMinBytes {
+				inline = true
+			}
+		}
+	}
+	if inline {
+		if len(encs) == 0 {
+			var zero SampleEncryption
+			for _, s := range samples {
+				if err := dec.DecryptSample(s, zero); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
 		for i, s := range samples {
-			if err := dec.DecryptSample(s, encAt(i)); err != nil {
+			if err := dec.DecryptSample(s, encs[i]); err != nil {
 				return err
 			}
 		}
@@ -678,8 +1088,17 @@ func DecryptSamples(dec SampleDecrypter, samples [][]byte, encs []SampleEncrypti
 		wg.Add(1)
 		go func(worker int) {
 			defer wg.Done()
+			if len(encs) == 0 {
+				var zero SampleEncryption
+				for i := worker; i < len(samples); i += workers {
+					if err := dec.DecryptSample(samples[i], zero); err != nil && errs[worker] == nil {
+						errs[worker] = err
+					}
+				}
+				return
+			}
 			for i := worker; i < len(samples); i += workers {
-				if err := dec.DecryptSample(samples[i], encAt(i)); err != nil && errs[worker] == nil {
+				if err := dec.DecryptSample(samples[i], encs[i]); err != nil && errs[worker] == nil {
 					errs[worker] = err
 				}
 			}
@@ -703,11 +1122,11 @@ func parseMoofSenc(moof *mp4ff.MoofBox, encInfo InitEncryption) error {
 	return nil
 }
 
-func extractFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo InitEncryption) ([]SampleEncryption, bool, error) {
+func extractFragmentEncryptionInto(moof *mp4ff.MoofBox, sampleCount int, encInfo InitEncryption, dst []SampleEncryption) ([]SampleEncryption, bool, error) {
 	if moof == nil || sampleCount == 0 {
 		return nil, false, nil
 	}
-	var encs []SampleEncryption
+	encs := dst[:0]
 	sawSenc := false
 	for _, traf := range moof.Trafs {
 		if traf.Senc == nil {
@@ -736,9 +1155,8 @@ func extractFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo Ini
 	}
 	if encInfo.Scheme == "cenc" {
 		if len(encInfo.DefaultConstantIV) > 0 {
-			encs = make([]SampleEncryption, sampleCount)
-			for i := range encs {
-				encs[i] = SampleEncryption{IV: encInfo.DefaultConstantIV}
+			for range sampleCount {
+				encs = append(encs, SampleEncryption{IV: encInfo.DefaultConstantIV})
 			}
 			return encs, true, nil
 		}
@@ -748,16 +1166,13 @@ func extractFragmentEncryption(moof *mp4ff.MoofBox, sampleCount int, encInfo Ini
 	return nil, true, nil
 }
 
-func boxHeaderBytes(hdr mp4ff.BoxHeader) []byte {
+func writeBoxHeader(dst []byte, hdr mp4ff.BoxHeader) {
 	if hdr.Hdrlen == 16 {
-		b := make([]byte, 16)
-		binary.BigEndian.PutUint32(b, 1)
-		copy(b[4:8], hdr.Name)
-		binary.BigEndian.PutUint64(b[8:], hdr.Size)
-		return b
+		binary.BigEndian.PutUint32(dst, 1)
+		copy(dst[4:8], hdr.Name)
+		binary.BigEndian.PutUint64(dst[8:], hdr.Size)
+		return
 	}
-	b := make([]byte, 8)
-	binary.BigEndian.PutUint32(b, uint32(hdr.Size))
-	copy(b[4:8], hdr.Name)
-	return b
+	binary.BigEndian.PutUint32(dst, uint32(hdr.Size))
+	copy(dst[4:8], hdr.Name)
 }

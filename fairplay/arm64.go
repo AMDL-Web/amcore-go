@@ -43,6 +43,8 @@ type arm64Mem struct {
 	blk                                 []byte
 	spBase, frameBase, ctxBase, blkBase uint64
 	x                                   [31]uint64
+	captureR1                           bool
+	r1Idx                               [16]byte
 }
 
 // parseArm64Template reads the arm64 template shape the macOS backend serves from
@@ -61,20 +63,24 @@ func parseArm64Template(body []byte) (*arm64Template, error) {
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("parse arm64 key template: %w", err)
 	}
-	if raw.Ctx == nil || raw.Frame == nil {
+	return parseArm64TemplateFields(raw.Ctx, raw.Frame, raw.X, raw.SpBase, raw.CtxBase, raw.BlkBase)
+}
+
+func parseArm64TemplateFields(ctxField, frameField *string, xFields []string, spBase, ctxBase, blkBase *string) (*arm64Template, error) {
+	if ctxField == nil || frameField == nil {
 		return nil, errors.New("arm64 key template has no ctx or frame")
 	}
-	if len(raw.X) != 31 {
-		return nil, fmt.Errorf("arm64 key template has %d registers, want 31", len(raw.X))
+	if len(xFields) != 31 {
+		return nil, fmt.Errorf("arm64 key template has %d registers, want 31", len(xFields))
 	}
-	ctx, err := decodeBase64(*raw.Ctx)
+	ctx, err := decodeBase64(*ctxField)
 	if err != nil {
 		return nil, fmt.Errorf("decode arm64 key template ctx: %w", err)
 	}
 	if len(ctx) < arm64CtxSize {
 		return nil, fmt.Errorf("arm64 key template ctx is %d bytes, want at least %d", len(ctx), arm64CtxSize)
 	}
-	frame, err := decodeBase64(*raw.Frame)
+	frame, err := decodeBase64(*frameField)
 	if err != nil {
 		return nil, fmt.Errorf("decode arm64 key template frame: %w", err)
 	}
@@ -82,7 +88,7 @@ func parseArm64Template(body []byte) (*arm64Template, error) {
 		return nil, fmt.Errorf("arm64 key template frame is %d bytes, want at least %d", len(frame), arm64FrameSize)
 	}
 	t := &arm64Template{ctx: ctx[:arm64CtxSize], frame: frame[:arm64FrameSize]}
-	for i, s := range raw.X {
+	for i, s := range xFields {
 		v, err := parseRegister64(s)
 		if err != nil {
 			return nil, fmt.Errorf("arm64 key template x%d: %w", i, err)
@@ -93,7 +99,7 @@ func parseArm64Template(body []byte) (*arm64Template, error) {
 		name string
 		val  *string
 		dst  *uint64
-	}{{"spBase", raw.SpBase, &t.bases.sp}, {"ctxBase", raw.CtxBase, &t.bases.ctx}, {"blkBase", raw.BlkBase, &t.bases.blk}} {
+	}{{"spBase", spBase, &t.bases.sp}, {"ctxBase", ctxBase, &t.bases.ctx}, {"blkBase", blkBase, &t.bases.blk}} {
 		if r.val == nil {
 			continue
 		}

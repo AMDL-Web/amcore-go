@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -23,7 +24,7 @@ func writeEnvelope(w http.ResponseWriter, status, code int, msg string, data any
 	_ = json.NewEncoder(w).Encode(envelope{Code: code, Msg: msg, Data: raw})
 }
 
-func loadFairPlayGolden(t *testing.T) (tmplJSON, ct, pt []byte) {
+func loadFairPlayGolden(t testing.TB) (tmplJSON, ct, pt []byte) {
 	t.Helper()
 	read := func(ext string) []byte {
 		b, err := os.ReadFile(filepath.Join("..", "fairplay", "testdata", "track_1720704575_s1."+ext))
@@ -668,7 +669,7 @@ func TestPreparePrefetchParallelDecryptAndOptions(t *testing.T) {
 	if err != nil {
 		t.Fatalf("stat storeDir: %v", err)
 	}
-	if info.Mode().Perm() != 0o700 {
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o700 {
 		t.Fatalf("storeDir mode = %o, want 0700", info.Mode().Perm())
 	}
 	entries, err := os.ReadDir(storeDir)
@@ -683,9 +684,32 @@ func TestPreparePrefetchParallelDecryptAndOptions(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if fi.Mode().Perm() != 0o600 {
+		if runtime.GOOS != "windows" && fi.Mode().Perm() != 0o600 {
 			t.Fatalf("store file %s mode = %o, want 0600", e.Name(), fi.Mode().Perm())
 		}
+		if fi.Size() > 128 {
+			t.Fatalf("store file %s size = %d bytes, want compact <= 128 bytes", e.Name(), fi.Size())
+		}
+	}
+
+	// Warm-start a fresh Client from the compacted DirStore with zero HTTP calls.
+	hitsBeforeWarm := keyHits.Load()
+	warmClient, err := NewClient(Config{Address: srv.URL}, WithTemplateStore(store))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer warmClient.Close()
+	warmDec, err := warmClient.Key(ctx, "1720704575", "skd://u2")
+	if err != nil {
+		t.Fatalf("warm-start Key = %v", err)
+	}
+	if keyHits.Load() != hitsBeforeWarm {
+		t.Fatalf("warm-start hit HTTP /key (%d -> %d)", hitsBeforeWarm, keyHits.Load())
+	}
+	warmBuf := append([]byte(nil), ct...)
+	warmDec.DecryptSample(warmBuf)
+	if !bytes.Equal(warmBuf, pt) {
+		t.Fatal("warm-start compact DirStore decrypt mismatch")
 	}
 
 	// Exercise parallel samplePool path in DecryptFragment (>= 32 samples).
@@ -739,5 +763,161 @@ func TestPreparePrefetchParallelDecryptAndOptions(t *testing.T) {
 	}
 	if customCalls.Load() != 1 {
 		t.Fatalf("custom parser calls = %d, want 1", customCalls.Load())
+	}
+}
+
+func TestCompactKeyFormatNegotiation(t *testing.T) {
+	tmplRaw, ct, pt := loadFairPlayGolden(t)
+	parsed, err := parseFairPlayTemplate(tmplRaw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compactRaw, ok := parsed.(interface{ CompactJSON() ([]byte, bool) }).CompactJSON()
+	if !ok {
+		t.Fatal("expected golden template to produce CompactJSON")
+	}
+
+	var lastFormat atomic.Value
+	lastFormat.Store("")
+	var advertiseFormats atomic.Value
+	advertiseFormats.Store([]string{"aes128cbc", "x86"})
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			caps := map[string]any{"key": true}
+			if fmts := advertiseFormats.Load().([]string); len(fmts) > 0 {
+				caps["keyFormats"] = fmts
+			}
+			writeEnvelope(w, http.StatusOK, 0, "SUCCESS", map[string]any{
+				"regions":      []string{"jp"},
+				"capabilities": caps,
+			})
+		case "/key":
+			f := r.URL.Query().Get("format")
+			lastFormat.Store(f)
+			if f == "aes128cbc" {
+				_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(compactRaw) + `}`))
+				return
+			}
+			_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(tmplRaw) + `}`))
+		default:
+			t.Errorf("unexpected path %s", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	ctx := context.Background()
+
+	// 1. Default client negotiates format=aes128cbc once /status advertises it.
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	st, err := c.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status = %v", err)
+	}
+	if !c.SupportsCompactKey() {
+		t.Fatalf("SupportsCompactKey() = false after status %+v, want true", st.Capabilities)
+	}
+	dec, err := c.Key(ctx, "1720704575", "skd://compact-1")
+	if err != nil {
+		t.Fatalf("Key(compact) = %v", err)
+	}
+	if got := lastFormat.Load().(string); got != "aes128cbc" {
+		t.Fatalf("/key format param = %q, want aes128cbc", got)
+	}
+	buf := append([]byte(nil), ct...)
+	dec.DecryptSample(buf)
+	if !bytes.Equal(buf, pt) {
+		t.Fatal("compact-negotiated key decrypted mismatch")
+	}
+
+	// 2. Custom template parser never opts into format=aes128cbc.
+	customClient, err := NewClient(Config{Address: srv.URL}, WithTemplateParser(parseFairPlayTemplate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer customClient.Close()
+	if _, err := customClient.Status(ctx); err != nil {
+		t.Fatalf("customClient.Status = %v", err)
+	}
+	if customClient.SupportsCompactKey() {
+		t.Fatal("custom parser client should not report SupportsCompactKey()=true")
+	}
+	lastFormat.Store("sentinel")
+	if _, err := customClient.Key(ctx, "1720704575", "skd://compact-custom"); err != nil {
+		t.Fatalf("customClient.Key = %v", err)
+	}
+	if got := lastFormat.Load().(string); got != "" {
+		t.Fatalf("custom parser sent format=%q, want empty", got)
+	}
+
+	// 3. Backend advertising only ["arm64"] does not trigger format=aes128cbc.
+	advertiseFormats.Store([]string{"arm64"})
+	if _, err := c.Status(ctx); err != nil {
+		t.Fatalf("Status(arm64) = %v", err)
+	}
+	if c.SupportsCompactKey() {
+		t.Fatal("SupportsCompactKey() = true for keyFormats=[arm64], want false")
+	}
+	lastFormat.Store("sentinel")
+	if _, err := c.Key(ctx, "1720704575", "skd://arm64-only"); err != nil {
+		t.Fatalf("Key(arm64-only) = %v", err)
+	}
+	if got := lastFormat.Load().(string); got != "" {
+		t.Fatalf("arm64-only backend received format=%q, want empty", got)
+	}
+}
+
+func BenchmarkDecryptFragment(b *testing.B) {
+	tmpl, ct, _ := loadFairPlayGolden(b)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/status" {
+			_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":{"regions":["jp"],"capabilities":{"key":true}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"code":0,"msg":"SUCCESS","data":` + string(tmpl) + `}`))
+	}))
+	defer srv.Close()
+
+	c, err := NewClient(Config{Address: srv.URL})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer c.Close()
+
+	ctx := context.Background()
+	sess, err := c.NewDecryptSession(ctx, "1720704575")
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer sess.Close()
+
+	// Warm the key cache and status once before timing fragment decryption.
+	if _, err := sess.DecryptFragment("skd://bench", [][]byte{append([]byte(nil), ct...)}); err != nil {
+		b.Fatal(err)
+	}
+
+	const nSamples = 50
+	samples := make([][]byte, nSamples)
+	totalBytes := int64(0)
+	for i := range samples {
+		samples[i] = make([]byte, len(ct))
+		totalBytes += int64(len(ct))
+	}
+
+	b.SetBytes(totalBytes)
+	b.ReportAllocs()
+	for b.Loop() {
+		for i := range samples {
+			copy(samples[i], ct)
+		}
+		if _, err := sess.DecryptFragment("skd://bench", samples); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

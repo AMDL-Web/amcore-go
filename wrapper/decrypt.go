@@ -48,6 +48,7 @@ const (
 	PrefetchAdamID = "0"
 
 	minChunkBytes       = 32 << 10
+	fastMinChunkBytes   = 512 << 10
 	prefetchSubpriority = 1 << 40
 )
 
@@ -108,6 +109,7 @@ func (c *Client) UsesDecryptSample(ctx context.Context) bool {
 		return false
 	}
 	if body.Capabilities == nil {
+		c.recordStatusCapabilities(body)
 		// Only cache legacy /key mode once at least one account is ready; while
 		// booting, capabilities may not be populated yet.
 		if body.Ready == nil || *body.Ready {
@@ -253,7 +255,13 @@ func (c *Client) templateFor(ctx context.Context, adamID, key string, needed boo
 			return nil, err
 		}
 		if c.store != nil && len(raw) > 0 {
-			_ = c.store.Save(key, raw)
+			toSave := raw
+			if compactable, ok := dec.(interface{ CompactJSON() ([]byte, bool) }); ok {
+				if compact, ok := compactable.CompactJSON(); ok {
+					toSave = compact
+				}
+			}
+			_ = c.store.Save(key, toSave)
 		}
 		return dec, nil
 	})
@@ -284,7 +292,11 @@ func (c *Client) fetchTemplateOnce(ctx context.Context, adamID, key string, need
 		raw []byte
 	)
 	err := c.withKeyPermits(ctx, needed, func() error {
-		data, err := c.call(ctx, http.MethodGet, "/key", url.Values{"adamId": {adamID}, "uri": {key}}, nil)
+		params := url.Values{"adamId": {adamID}, "uri": {key}}
+		if c.SupportsCompactKey() {
+			params.Set("format", "aes128cbc")
+		}
+		data, err := c.call(ctx, http.MethodGet, "/key", params, nil)
 		if err != nil {
 			return err
 		}
@@ -472,7 +484,11 @@ func newSamplePool(size int) *samplePool {
 }
 
 func (p *samplePool) decrypt(dec SampleDecrypter, samples [][]byte) {
-	chunks := splitSamples(samples, p.size)
+	minBytes := minChunkBytes
+	if fp, ok := dec.(interface{ FastPath() bool }); ok && fp.FastPath() {
+		minBytes = fastMinChunkBytes
+	}
+	chunks := splitSamples(samples, p.size, minBytes)
 	if len(chunks) == 1 {
 		decryptAll(dec, chunks[0])
 		return
@@ -496,12 +512,12 @@ func decryptAll(dec SampleDecrypter, samples [][]byte) {
 	}
 }
 
-func splitSamples(samples [][]byte, parts int) [][][]byte {
+func splitSamples(samples [][]byte, parts, minBytes int) [][][]byte {
 	total := 0
 	for _, sample := range samples {
 		total += len(sample)
 	}
-	parts = min(parts, len(samples), total/minChunkBytes)
+	parts = min(parts, len(samples), total/minBytes)
 	if parts <= 1 {
 		return [][][]byte{samples}
 	}

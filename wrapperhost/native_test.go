@@ -242,10 +242,13 @@ func runFakeNativeServeV2(baseDir, host, port, proxy string) {
 			"code": 0,
 			"msg":  "SUCCESS",
 			"data": map[string]any{
-				"regions":      []string{region},
-				"name":         appleID,
-				"capabilities": map[string]any{"key": true},
-				"keyEpoch":     epoch.Load(),
+				"regions": []string{region},
+				"name":    appleID,
+				"capabilities": map[string]any{
+					"key":        true,
+					"keyFormats": []string{"aes128cbc", "x86"},
+				},
+				"keyEpoch": epoch.Load(),
 			},
 		})
 	})

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -91,10 +92,12 @@ type LoginResult struct {
 	LoginID string `json:"login_id,omitempty"`
 }
 
-// Capabilities reports which FairPlay decryption routes the wrapper supports.
+// Capabilities reports which FairPlay decryption routes and key formats the
+// wrapper supports.
 type Capabilities struct {
-	Key           bool `json:"key"`
-	DecryptSample bool `json:"decryptSample"`
+	Key           bool     `json:"key"`
+	DecryptSample bool     `json:"decryptSample"`
+	KeyFormats    []string `json:"keyFormats,omitempty"`
 }
 
 // Status describes the wrapper state returned by GET /status.
@@ -173,6 +176,7 @@ type Client struct {
 	manifestLimit *semaphore
 
 	parse        TemplateParser
+	customParser bool
 	store        TemplateStore
 	templates    *templateCache
 	samples      *samplePool
@@ -182,6 +186,7 @@ type Client struct {
 	// decryptMode caches whether the wrapper requires POST /decrypt-sample:
 	// 0 = unknown, 1 = /key templates supported, 2 = /decrypt-sample only.
 	decryptMode  atomic.Int32
+	compactKey   atomic.Bool
 	lastKeyEpoch atomic.Uint64
 
 	logins     loginBook
@@ -198,7 +203,10 @@ type ClientOption func(*Client)
 // WithTemplateParser replaces the default FairPlay template parser
 // ([fairplay.ParseTemplate]).
 func WithTemplateParser(parse TemplateParser) ClientOption {
-	return func(c *Client) { c.parse = parse }
+	return func(c *Client) {
+		c.parse = parse
+		c.customParser = true
+	}
 }
 
 // WithTemplateStore attaches a persistent [TemplateStore] (such as
@@ -444,15 +452,51 @@ func (c *Client) fetchStatus(ctx context.Context) (statusBody, error) {
 	return body, err
 }
 
+// SupportsCompactKey reports whether the wrapper has advertised support for
+// compact "aes128cbc" /key templates (via /status capabilities.keyFormats) and
+// this client is using the built-in FairPlay parser.
+func (c *Client) SupportsCompactKey() bool {
+	return !c.customParser && c.compactKey.Load()
+}
+
 func (c *Client) recordCapabilities(caps *Capabilities) {
 	if caps == nil {
 		return
 	}
+	c.compactKey.Store(slices.Contains(caps.KeyFormats, "aes128cbc"))
 	if !caps.Key && caps.DecryptSample {
 		c.decryptMode.Store(2)
 		return
 	}
 	c.decryptMode.Store(1)
+}
+
+func (c *Client) recordStatusCapabilities(body statusBody) {
+	if body.Capabilities != nil {
+		c.recordCapabilities(body.Capabilities)
+		return
+	}
+	if body.Instances == nil {
+		return
+	}
+	// Multi-account hubs without a top-level capabilities block may report
+	// capabilities per instance; enable compact /key only when every ready
+	// instance explicitly advertises "aes128cbc".
+	readyWithCaps := 0
+	allCompact := true
+	for _, inst := range *body.Instances {
+		if !inst.Ready {
+			continue
+		}
+		if inst.Capabilities == nil || !slices.Contains(inst.Capabilities.KeyFormats, "aes128cbc") {
+			allCompact = false
+			break
+		}
+		readyWithCaps++
+	}
+	if readyWithCaps > 0 {
+		c.compactKey.Store(allCompact)
+	}
 }
 
 func (c *Client) observeKeyEpoch(epoch uint64) {
@@ -472,7 +516,7 @@ func (c *Client) Status(ctx context.Context) (Status, error) {
 	if err != nil {
 		return Status{}, err
 	}
-	c.recordCapabilities(body.Capabilities)
+	c.recordStatusCapabilities(body)
 	c.observeKeyEpoch(body.KeyEpoch)
 	status := Status{
 		Ready:          true,

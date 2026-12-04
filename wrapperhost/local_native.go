@@ -53,8 +53,8 @@ func (h *Host) removeLocalRegistry(id string) {
 }
 
 func (h *Host) probeNativeStatus(ctx context.Context, baseURL string) (region string, ok bool) {
-	region, _, ok = probeNativeStatus(ctx, h.client, baseURL)
-	return region, ok
+	info, ok := probeNativeStatus(ctx, h.client, baseURL)
+	return info.region, ok
 }
 
 // nativeRun supervises the single active local native-lite-server process for Host.
@@ -126,12 +126,12 @@ func (h *Host) spawnNativeServerOnce(ctx context.Context, run *nativeRun) (*nati
 	procMu.Unlock()
 
 	baseURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	region, _, err := waitNativeReady(ctx, h.client, p, run.stop, baseURL, h.readyTimeout)
+	info, err := waitNativeReady(ctx, h.client, p, run.stop, baseURL, h.readyTimeout)
 	if err != nil {
 		p.kill()
 		return nil, "", "", err
 	}
-	return p, baseURL, region, nil
+	return p, baseURL, info.region, nil
 }
 
 func (h *Host) superviseLocalNative(run *nativeRun, first *nativeProcess) {

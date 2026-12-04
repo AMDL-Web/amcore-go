@@ -631,6 +631,58 @@ func TestHubReplyCodeStrictValidation(t *testing.T) {
 	}
 }
 
+func TestNativeHubPropagatesKeyFormatsAndForwardsFormatParam(t *testing.T) {
+	rtDir := filepath.Join(t.TempDir(), "native-runtime")
+	installFakeNativeV2(t, rtDir)
+	dataDir := t.TempDir()
+
+	seedAccount := func(email, region string) {
+		id := InstanceID(email)
+		acctDir := filepath.Join(dataDir, "instances", id)
+		if err := os.MkdirAll(acctDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		_ = os.WriteFile(filepath.Join(acctDir, "APPLE_ID"), []byte(email+"\n"), 0o600)
+		_ = os.WriteFile(filepath.Join(acctDir, "STOREFRONT_ID"), []byte(region+"\n"), 0o600)
+		_ = os.WriteFile(filepath.Join(acctDir, "MUSIC_TOKEN"), []byte("tok-"+region+"\n"), 0o600)
+		if err := upsertRegistryEntry(filepath.Join(dataDir, "accounts.json"), id, email, region); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seedAccount("compact@example.com", "jp")
+
+	hub, err := StartNativeHub(NativeHubConfig{
+		RuntimeDir:   rtDir,
+		DataDir:      dataDir,
+		ReadyTimeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("StartNativeHub: %v", err)
+	}
+	defer hub.Close()
+	waitHubReady(t, hub.URL(), "", 1)
+
+	_, st := hubJSON(t, http.MethodGet, hub.URL()+"/status", "", nil)
+	data := st["data"].(map[string]any)
+	caps, ok := data["capabilities"].(map[string]any)
+	if !ok || caps["key"] != true {
+		t.Fatalf("top-level capabilities = %v, want key=true", data["capabilities"])
+	}
+	fmts, _ := caps["keyFormats"].([]any)
+	if len(fmts) < 1 || fmts[0] != "aes128cbc" {
+		t.Fatalf("top-level capabilities.keyFormats = %v, want [aes128cbc ...]", fmts)
+	}
+
+	_, keyRep := hubJSON(t, http.MethodGet, hub.URL()+"/key?adamId=123&uri=skd://k1&format=aes128cbc", "", nil)
+	if jsonCode(t, keyRep) != 0 {
+		t.Fatalf("GET /key = %v", keyRep)
+	}
+	keyData := keyRep["data"].(map[string]any)
+	if q, _ := keyData["query"].(string); !strings.Contains(q, "format=aes128cbc") {
+		t.Fatalf("forwarded /key query = %q, want format=aes128cbc", q)
+	}
+}
+
 func statusHubEpoch(t *testing.T, baseURL string) uint64 {
 	t.Helper()
 	_, st := hubJSON(t, http.MethodGet, baseURL+"/status", "", nil)
