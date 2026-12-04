@@ -1,7 +1,6 @@
 package amhelper
 
 import (
-	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -312,8 +311,12 @@ func (w *wrapperBridge) wake() bool {
 		if json.Unmarshal(raw, &env) != nil || env.Code != 0 || len(env.Data) == 0 {
 			return
 		}
-		if _, err := fairplay.ParseTemplate(env.Data); err == nil && w.store != nil {
-			_ = w.store.Save(wrapper.PrefetchKeyURI, env.Data)
+		if tmpl, err := fairplay.ParseTemplate(env.Data); err == nil && w.store != nil {
+			toSave := env.Data
+			if compact, ok := tmpl.CompactJSON(); ok {
+				toSave = compact
+			}
+			_ = w.store.Save(wrapper.PrefetchKeyURI, toSave)
 		}
 	}()
 	return true
@@ -826,7 +829,7 @@ func (s *server) song(wb *wrapperBridge, w http.ResponseWriter, r *http.Request)
 
 	err = ammp4.DecryptStream(
 		ctx,
-		bufio.NewReaderSize(body, 1<<20),
+		body,
 		w,
 		func(desc int, fresh bool) (ammp4.SampleDecrypter, error) {
 			i := desc - 1

@@ -48,6 +48,7 @@ const (
 	PrefetchAdamID = "0"
 
 	minChunkBytes       = 32 << 10
+	fastMinChunkBytes   = 512 << 10
 	prefetchSubpriority = 1 << 40
 )
 
@@ -253,7 +254,13 @@ func (c *Client) templateFor(ctx context.Context, adamID, key string, needed boo
 			return nil, err
 		}
 		if c.store != nil && len(raw) > 0 {
-			_ = c.store.Save(key, raw)
+			toSave := raw
+			if compactable, ok := dec.(interface{ CompactJSON() ([]byte, bool) }); ok {
+				if compact, ok := compactable.CompactJSON(); ok {
+					toSave = compact
+				}
+			}
+			_ = c.store.Save(key, toSave)
 		}
 		return dec, nil
 	})
@@ -472,7 +479,11 @@ func newSamplePool(size int) *samplePool {
 }
 
 func (p *samplePool) decrypt(dec SampleDecrypter, samples [][]byte) {
-	chunks := splitSamples(samples, p.size)
+	minBytes := minChunkBytes
+	if fp, ok := dec.(interface{ FastPath() bool }); ok && fp.FastPath() {
+		minBytes = fastMinChunkBytes
+	}
+	chunks := splitSamples(samples, p.size, minBytes)
 	if len(chunks) == 1 {
 		decryptAll(dec, chunks[0])
 		return
@@ -496,12 +507,12 @@ func decryptAll(dec SampleDecrypter, samples [][]byte) {
 	}
 }
 
-func splitSamples(samples [][]byte, parts int) [][][]byte {
+func splitSamples(samples [][]byte, parts, minBytes int) [][][]byte {
 	total := 0
 	for _, sample := range samples {
 		total += len(sample)
 	}
-	parts = min(parts, len(samples), total/minChunkBytes)
+	parts = min(parts, len(samples), total/minBytes)
 	if parts <= 1 {
 		return [][][]byte{samples}
 	}
