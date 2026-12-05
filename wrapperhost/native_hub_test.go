@@ -683,6 +683,95 @@ func TestNativeHubPropagatesKeyFormatsAndForwardsFormatParam(t *testing.T) {
 	}
 }
 
+func TestNativeMaxRSSKBDefaultsAndOverrides(t *testing.T) {
+	t.Setenv("WRAPPERHOST_MAX_RSS_MB", "")
+	t.Setenv("NATIVE_MAX_RSS_MB", "")
+
+	if got := nativeMaxRSSKB("linux", 0); got != 512*1024 {
+		t.Fatalf("nativeMaxRSSKB(linux, 0) = %d, want %d", got, 512*1024)
+	}
+	if got := nativeMaxRSSKB("windows", 0); got != 1536*1024 {
+		t.Fatalf("nativeMaxRSSKB(windows, 0) = %d, want %d", got, 1536*1024)
+	}
+	if got := nativeMaxRSSKB("darwin", 0); got != 0 {
+		t.Fatalf("nativeMaxRSSKB(darwin, 0) = %d, want 0", got)
+	}
+	if got := nativeMaxRSSKB("linux", 256<<20); got != 256*1024 {
+		t.Fatalf("nativeMaxRSSKB(linux, 256MiB) = %d, want %d", got, 256*1024)
+	}
+
+	t.Setenv("WRAPPERHOST_MAX_RSS_MB", "0")
+	if got := nativeMaxRSSKB("linux", 0); got != 0 {
+		t.Fatalf("nativeMaxRSSKB(linux, env=0) = %d, want 0", got)
+	}
+
+	t.Setenv("WRAPPERHOST_MAX_RSS_MB", "768")
+	if got := nativeMaxRSSKB("linux", 0); got != 768*1024 {
+		t.Fatalf("nativeMaxRSSKB(linux, env=768) = %d, want %d", got, 768*1024)
+	}
+}
+
+func TestNativeHubBudgetRecycleOnStatsLine(t *testing.T) {
+	rtDir := filepath.Join(t.TempDir(), "native-runtime")
+	installFakeNativeV2(t, rtDir)
+	dataDir := t.TempDir()
+
+	id := InstanceID("jp-recycle@example.com")
+	instDir := filepath.Join(dataDir, "instances", id)
+	if err := os.MkdirAll(instDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(instDir, "APPLE_ID"), []byte("jp-recycle@example.com\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(instDir, "STOREFRONT_ID"), []byte("jp\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(instDir, "MUSIC_TOKEN"), []byte("tok-jp-recycle\n"), 0o600)
+
+	var epochChanges atomic.Int64
+	var logBuf bytes.Buffer
+	var logMu sync.Mutex
+	safeLog := &lockedWriter{mu: &logMu, w: &logBuf}
+
+	hub, err := StartNativeHub(NativeHubConfig{
+		RuntimeDir:         rtDir,
+		DataDir:            dataDir,
+		Log:                safeLog,
+		ReadyTimeout:       10 * time.Second,
+		HealthPollInterval: 100 * time.Millisecond,
+		RestartMin:         50 * time.Millisecond,
+		MaxRSSBytes:        512 << 20,
+		OnEpochChange: func() {
+			epochChanges.Add(1)
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartNativeHub: %v", err)
+	}
+	defer hub.Close()
+	waitHubReady(t, hub.URL(), "", 1)
+
+	epBefore := statusHubEpoch(t, hub.URL())
+	cbBefore := epochChanges.Load()
+
+	// Trigger fake child to emit rss_kb=600000 (> 512 MiB) to stderr.
+	_, _ = hubJSON(t, http.MethodGet, hub.URL()+"/m3u8?adamId=emitoverbudget", "", nil)
+
+	deadline := time.Now().Add(10 * time.Second)
+	for time.Now().Before(deadline) {
+		if statusHubEpoch(t, hub.URL()) > epBefore && epochChanges.Load() > cbBefore {
+			waitHubReady(t, hub.URL(), "", 1)
+			logMu.Lock()
+			logs := logBuf.String()
+			logMu.Unlock()
+			if !strings.Contains(logs, "exceeded budget (rss_kb=600000") {
+				t.Fatalf("expected budget recycle log entry, got:\n%s", logs)
+			}
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for NativeHub budget recycle restart (epoch %d -> %d, callbacks %d -> %d)",
+		epBefore, statusHubEpoch(t, hub.URL()), cbBefore, epochChanges.Load())
+}
+
 func statusHubEpoch(t *testing.T, baseURL string) uint64 {
 	t.Helper()
 	_, st := hubJSON(t, http.MethodGet, baseURL+"/status", "", nil)
