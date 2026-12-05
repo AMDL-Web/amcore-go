@@ -85,7 +85,8 @@ type NativeHubConfig struct {
 	RestartMin time.Duration
 	RestartMax time.Duration
 	// MaxRSSBytes and MaxHandles optionally override per-child recycle budgets.
-	// Zero uses environment/platform defaults (Windows: 1536 MiB / 500000 handles).
+	// Zero uses environment/platform defaults (Linux: 512 MiB; Windows: 1536 MiB /
+	// 500000 handles). Set WRAPPERHOST_MAX_RSS_MB=0 to disable RSS recycling.
 	MaxRSSBytes uint64
 	MaxHandles  uint64
 }

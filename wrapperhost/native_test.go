@@ -275,6 +275,9 @@ func runFakeNativeServeV2(baseDir, host, port, proxy string) {
 		if r.URL.Query().Get("adamId") == "bumpepoch" {
 			epoch.Add(1)
 		}
+		if r.URL.Query().Get("adamId") == "emitoverbudget" {
+			fmt.Fprintln(os.Stderr, "[stats] rss_kb=600000 threads=16 key_ctx=1 kd_epoch=1")
+		}
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"code": 0,
 			"msg":  "SUCCESS",

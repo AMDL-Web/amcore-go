@@ -875,8 +875,11 @@ func nativeMaxRSSKB(goos string, overrideBytes uint64) uint64 {
 		return overrideBytes / 1024
 	}
 	var defMB uint64
-	if goos == "windows" {
+	switch goos {
+	case "windows":
 		defMB = 1536
+	case "linux":
+		defMB = 512
 	}
 	return nativeBudgetEnv([]string{"WRAPPERHOST_MAX_RSS_MB", "NATIVE_MAX_RSS_MB"}, defMB) * 1024
 }
