@@ -98,7 +98,7 @@ jobs:
       - name: Vet all modules
         run: |
           set -euo pipefail
-          for mod in . activity motionvideo playback player wrapperhost; do
+          for mod in . activity playback player wrapperhost; do
             echo "=== go vet ($mod) ==="
             (cd "$mod" && go vet ./...)
           done
@@ -112,7 +112,7 @@ jobs:
             os="${target%/*}"
             arch="${target#*/}"
             echo "=== cross-build $target ==="
-            for mod in . activity motionvideo playback player wrapperhost; do
+            for mod in . activity playback player wrapperhost; do
               (cd "$mod" && CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build ./...)
             done
           done
@@ -136,7 +136,7 @@ jobs:
           set -euo pipefail
           tmp=$(mktemp -d)
           trap 'rm -rf "$tmp"' EXIT
-          mods=(. activity motionvideo playback player wrapperhost)
+          mods=(. activity playback player wrapperhost)
           pids=()
           for i in "${!mods[@]}"; do
             mod="${mods[$i]}"

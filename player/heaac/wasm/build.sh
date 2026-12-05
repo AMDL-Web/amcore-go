@@ -8,8 +8,7 @@
 #   player/heaac/wasm/build.sh [work directory]
 #
 # It downloads wasi-sdk and FFmpeg's sources, at the versions pinned here,
-# the same as motionvideo/wasm/build.sh's, into the work directory (by
-# default one under $TMPDIR). What of FFmpeg this builds is under the LGPL
+# into the work directory (by default one under $TMPDIR). What of FFmpeg this builds is under the LGPL
 # 2.1 or later, which the AGPL amcore-go is under allows; those sources, and
 # this, rebuild aac.wasm as it is.
 set -euo pipefail
