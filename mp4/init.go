@@ -107,7 +107,7 @@ func InspectInitEncryption(init *mp4ff.InitSegment) InitEncryption {
 	if trak.Mdia != nil && trak.Mdia.Mdhd != nil {
 		info.Timescale = trak.Mdia.Mdhd.Timescale
 	}
-	if trex := trackTrex(init.Moov, info.TrackID); trex != nil && trex.DefaultSampleDescriptionIndex > 0 {
+	if trex := TrackTrex(init.Moov, info.TrackID); trex != nil && trex.DefaultSampleDescriptionIndex > 0 {
 		info.DefaultSampleDescIndex = int(trex.DefaultSampleDescriptionIndex)
 	}
 	if sinf := init.Moov.GetSinf(info.TrackID); sinf != nil {
@@ -286,7 +286,10 @@ func SkipPriming(init *mp4ff.InitSegment, trak *mp4ff.TrakBox, prime uint64) {
 	trak.Children, trak.Edts = children, edts
 }
 
-func trackTrex(moov *mp4ff.MoovBox, trackID uint32) *mp4ff.TrexBox {
+// TrackTrex returns the trex box for trackID from moov.mvex, falling back to
+// the first trex when trackID is not explicitly matched, or nil when moov has
+// no mvex/trex boxes.
+func TrackTrex(moov *mp4ff.MoovBox, trackID uint32) *mp4ff.TrexBox {
 	if moov == nil || moov.Mvex == nil || len(moov.Mvex.Trexs) == 0 {
 		return nil
 	}

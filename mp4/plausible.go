@@ -62,6 +62,24 @@ func PlausibleSamples(predicate func([]byte) bool) func([][]byte) bool {
 	}
 }
 
+// PlausiblePrefixEnd returns the smallest prefix length of samples containing
+// up to [DefaultPlausibleSampleCount] samples of length >=
+// [MinEncryptedSampleLen], matching the exact prefix inspected by
+// [PlausibleSamples].
+func PlausiblePrefixEnd(samples [][]byte) int {
+	checked := 0
+	for i, s := range samples {
+		if len(s) < MinEncryptedSampleLen {
+			continue
+		}
+		checked++
+		if checked == DefaultPlausibleSampleCount {
+			return i + 1
+		}
+	}
+	return len(samples)
+}
+
 // PlausibilityChecker returns a batch plausibility checker for codec ("alac",
 // "aac", "mp4a", "aac-lc", "aac-he"), or nil when no plausibility heuristic
 // applies (for example Dolby Atmos "ec-3").
