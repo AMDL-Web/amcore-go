@@ -186,16 +186,16 @@ var x86IVSlots = [16]uint16{
 	240, 232, 1040, 192,
 }
 
-// extractX86AESKey attempts to algebraically extract and cryptographically
-// verify the exact AES-128-CBC (key, iv) equivalent of an x86 Temari template.
-func extractX86AESKey(ctx *ctxTable, stInit *state, r1 r1Entry) (*aesCBCKey, bool) {
+// extractX86AESKey algebraically extracts and cryptographically self-verifies
+// the exact AES-128-CBC (key, iv) equivalent of an x86 Temari template.
+func extractX86AESKey(ctx *ctxTable, stInit *state, r1 r1Entry) (*aesCBCKey, error) {
 	L, Linv, ok := buildLinearMaps(ctx.b[0x4180:0x4280], ctx.b[0x5300:0x5400])
 	if !ok {
-		return nil, false
+		return nil, fmt.Errorf("%w: x86 input/output tables are not a GF(2)-linear bijection", ErrAESExtractFailed)
 	}
 	cin, ok := findTdCin(ctx.w[19136>>2:19136>>2+256], &L, &Linv)
 	if !ok {
-		return nil, false
+		return nil, fmt.Errorf("%w: x86 Td input mask not found", ErrAESExtractFailed)
 	}
 
 	// Evaluate round1_mid + round1_tail on an all-zero 16-byte ciphertext block
@@ -252,7 +252,7 @@ func extractX86AESKey(ctx *ctxTable, stInit *state, r1 r1Entry) (*aesCBCKey, boo
 
 	aesKey, err := newAESCBCKey(key, iv)
 	if err != nil {
-		return nil, false
+		return nil, fmt.Errorf("%w: x86 init AES key: %v", ErrAESExtractFailed, err)
 	}
 
 	// Cryptographic 3-block (48-byte) self-verification against the white-box.
@@ -261,14 +261,14 @@ func extractX86AESKey(ctx *ctxTable, stInit *state, r1 r1Entry) (*aesCBCKey, boo
 	got := verifyInput
 	aesKey.decryptSample(got[:])
 	if got != want {
-		return nil, false
+		return nil, fmt.Errorf("%w: x86 3-block plaintext mismatch against white-box", ErrAESVerifyFailed)
 	}
-	return aesKey, true
+	return aesKey, nil
 }
 
-// extractArm64AESKey attempts to extract and cryptographically verify the exact
+// extractArm64AESKey extracts and cryptographically self-verifies the exact
 // AES-128-CBC (key, iv) equivalent of an arm64 lifted white-box template.
-func extractArm64AESKey(a *arm64Template) (*aesCBCKey, bool) {
+func extractArm64AESKey(a *arm64Template) (*aesCBCKey, error) {
 	frame := a.frame
 	base := a.bases.sp
 	ptrOff := func(slot uint32, need uint64) (uint64, bool) {
@@ -288,15 +288,15 @@ func extractArm64AESKey(a *arm64Template) (*aesCBCKey, bool) {
 
 	tInOff, ok := ptrOff(0x2418, 256)
 	if !ok {
-		return nil, false
+		return nil, fmt.Errorf("%w: arm64 invalid input table pointer at slot 0x2418", ErrAESExtractFailed)
 	}
 	tOutOff, ok := ptrOff(0x2410, 256)
 	if !ok {
-		return nil, false
+		return nil, fmt.Errorf("%w: arm64 invalid output table pointer at slot 0x2410", ErrAESExtractFailed)
 	}
 	L, Linv, ok := buildLinearMaps(frame[tInOff:tInOff+256], frame[tOutOff:tOutOff+256])
 	if !ok {
-		return nil, false
+		return nil, fmt.Errorf("%w: arm64 input/output tables are not a GF(2)-linear bijection", ErrAESExtractFailed)
 	}
 
 	// Discover the input mask cin for each of the four Round-1 Td tables
@@ -307,14 +307,14 @@ func extractArm64AESKey(a *arm64Template) (*aesCBCKey, bool) {
 	for t, slot := range tdSlots {
 		off, ok := ptrOff(slot, 1024)
 		if !ok || off%4 != 0 {
-			return nil, false
+			return nil, fmt.Errorf("%w: arm64 invalid Td%d table pointer at slot 0x%x", ErrAESExtractFailed, t, slot)
 		}
 		for i := range 256 {
 			tdWords[i] = binary.LittleEndian.Uint32(frame[off+uint64(i)*4:])
 		}
 		cin, ok := findTdCin(tdWords[:], &L, &Linv)
 		if !ok {
-			return nil, false
+			return nil, fmt.Errorf("%w: arm64 Td%d input mask not found", ErrAESExtractFailed, t)
 		}
 		cins[t] = cin
 	}
@@ -323,12 +323,8 @@ func extractArm64AESKey(a *arm64Template) (*aesCBCKey, bool) {
 	// capturing block 0's 16 Round-1 Td lookup indices simultaneously.
 	want := verifyInput
 	scratch := framePool.Get().(*scratchFrame)
-	defer func() {
-		scratch.owner = nil
-		framePool.Put(scratch)
-	}()
+	defer framePool.Put(scratch)
 	copy(scratch.frame, a.frame)
-	scratch.owner = nil
 	m := arm64Mem{
 		frame:     scratch.frame,
 		ctx:       a.ctx,
@@ -355,7 +351,7 @@ func extractArm64AESKey(a *arm64Template) (*aesCBCKey, bool) {
 	// Recover IV from block 0: IV = AES_Dec(key, ct0) ^ pt0.
 	blk, err := aes.NewCipher(key[:])
 	if err != nil {
-		return nil, false
+		return nil, fmt.Errorf("%w: arm64 init AES cipher: %v", ErrAESExtractFailed, err)
 	}
 	var dec0, iv [16]byte
 	blk.Decrypt(dec0[:], verifyInput[:16])
@@ -365,7 +361,7 @@ func extractArm64AESKey(a *arm64Template) (*aesCBCKey, bool) {
 
 	aesKey, err := newAESCBCKey(key, iv)
 	if err != nil {
-		return nil, false
+		return nil, fmt.Errorf("%w: arm64 init AES key: %v", ErrAESExtractFailed, err)
 	}
 
 	// Self-verify all 3 blocks (48 bytes; blocks 1–2 verify 256 independent bits
@@ -373,9 +369,9 @@ func extractArm64AESKey(a *arm64Template) (*aesCBCKey, bool) {
 	got := verifyInput
 	aesKey.decryptSample(got[:])
 	if got != want {
-		return nil, false
+		return nil, fmt.Errorf("%w: arm64 3-block plaintext mismatch against white-box", ErrAESVerifyFailed)
 	}
-	return aesKey, true
+	return aesKey, nil
 }
 
 // tryParseCanonicalCompactAESCBC parses the canonical zero-whitespace
@@ -429,5 +425,15 @@ func tryParseCanonicalCompactAESCBC(body []byte) (*aesCBCKey, bool) {
 	return k, true
 }
 
-// errInvalidCompactKey is returned for malformed arch="aes128cbc" templates.
-var errInvalidCompactKey = errors.New("aes128cbc template requires key and iv fields")
+var (
+	// ErrAESExtractFailed reports that ParseTemplate could not extract an
+	// equivalent AES-128-CBC key and IV from a FairPlay white-box template.
+	ErrAESExtractFailed = errors.New("fairplay: AES-128-CBC key extraction failed")
+
+	// ErrAESVerifyFailed reports that an extracted AES-128-CBC key and IV
+	// failed 3-block self-verification against the white-box template.
+	ErrAESVerifyFailed = errors.New("fairplay: AES-128-CBC self-verification failed")
+
+	// errInvalidCompactKey is returned for malformed arch="aes128cbc" templates.
+	errInvalidCompactKey = errors.New("aes128cbc template requires key and iv fields")
+)

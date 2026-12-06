@@ -40,27 +40,25 @@ type x86Template struct {
 // Template is a parsed decryption template for one content key. It is never
 // modified after ParseTemplate returns and is safe for concurrent use.
 //
-// When the white-box template reduces to a cryptographically verified standard
-// AES-128-CBC key and IV (true for Apple's x86_64 and arm64 FairPlay white-box
-// runtimes), aes is populated and the heavyweight white-box tables/frames are
-// discarded, reducing per-key memory from ~72–160 KiB to ~256 bytes and
-// enabling multi-block hardware AES-CBC decryption. If verification ever fails,
-// x86 or arm64 holds the exact white-box fallback state.
+// ParseTemplate always resolves a template into a verified standard
+// AES-128-CBC key and IV and discards any heavyweight white-box tables/frames.
+// White-box templates that fail AES extraction or 3-block self-verification
+// return an explicit error instead of falling back to runtime white-box
+// execution.
 type Template struct {
-	aes   *aesCBCKey
-	x86   *x86Template
-	arm64 *arm64Template
+	aes *aesCBCKey
 }
 
 // FastPath reports whether t decrypts via the verified AES-128-CBC fast path
-// (hardware-accelerated multi-block CBC on amd64/arm64).
+// (hardware-accelerated multi-block CBC on amd64/arm64). It is always true for
+// any Template returned by [ParseTemplate].
 func (t *Template) FastPath() bool {
 	return t != nil && t.aes != nil
 }
 
 // CompactJSON returns a compact (~96-byte) JSON encoding of t in the
 // {"arch":"aes128cbc","key":"...","iv":"..."} format accepted by
-// [ParseTemplate]. Returns (nil, false) if t is using the white-box fallback.
+// [ParseTemplate]. Returns (nil, false) only for a nil or zero-value Template.
 func (t *Template) CompactJSON() ([]byte, bool) {
 	if t == nil || t.aes == nil {
 		return nil, false
@@ -113,7 +111,10 @@ var x86ScratchPool = sync.Pool{New: func() any { return new(x86ParseScratch) }}
 //
 // For x86_64 and arm64 white-box templates, ParseTemplate extracts the
 // equivalent AES-128-CBC key and IV and cryptographically self-verifies them
-// against 3 blocks of the white-box before activating the hardware fast path.
+// against 3 blocks of the white-box. ParseTemplate is fail-closed: if AES
+// extraction or self-verification fails, it returns an error wrapping
+// [ErrAESExtractFailed] or [ErrAESVerifyFailed] without falling back to
+// runtime white-box decryption.
 func ParseTemplate(body []byte) (*Template, error) {
 	if k, ok := tryParseCanonicalCompactAESCBC(body); ok {
 		return &Template{aes: k}, nil
@@ -153,8 +154,12 @@ func ParseTemplate(body []byte) (*Template, error) {
 	}
 
 	if raw.AESKey != nil && raw.AESIV != nil {
-		if k, err := parseCompactAESCBC(*raw.AESKey, *raw.AESIV); err == nil {
+		k, err := parseCompactAESCBC(*raw.AESKey, *raw.AESIV)
+		if err == nil {
 			return &Template{aes: k}, nil
+		}
+		if raw.Arch != "arm64" && raw.Ctx == nil {
+			return nil, err
 		}
 	}
 
@@ -163,10 +168,11 @@ func ParseTemplate(body []byte) (*Template, error) {
 		if err != nil {
 			return nil, err
 		}
-		if k, ok := extractArm64AESKey(a); ok {
-			return &Template{aes: k}, nil
+		k, err := extractArm64AESKey(a)
+		if err != nil {
+			return nil, err
 		}
-		return &Template{arm64: a}, nil
+		return &Template{aes: k}, nil
 	}
 
 	if raw.Ctx == nil {
@@ -229,14 +235,11 @@ func ParseTemplate(body []byte) (*Template, error) {
 		*r.dst = v
 	}
 
-	if k, ok := extractX86AESKey(&xt.ctx, &xt.stInit, xt.r1); ok {
-		return &Template{aes: k}, nil
+	k, err := extractX86AESKey(&xt.ctx, &xt.stInit, xt.r1)
+	if err != nil {
+		return nil, err
 	}
-
-	// Fallback: retain full white-box state.
-	fallback := new(x86Template)
-	*fallback = *xt
-	return &Template{x86: fallback}, nil
+	return &Template{aes: k}, nil
 }
 
 // parseRegister reads a hex register value. r9 and rbp arrive as 64-bit

@@ -115,7 +115,7 @@
 
 | Package | Third-Party Deps | Purpose & Key Capabilities |
 | :--- | :--- | :--- |
-| **`fairplay`** | None (stdlib only) | Verified AES-128-CBC `(key, iv)` extraction from x86_64 and arm64 FairPlay white-box templates (3-block / 48 B self-verification with transparent white-box fallback), runtime-dispatched multi-block hardware assembly kernels (`amd64`: 8-way AES-NI, 16-way AVX2 VAES, 32-way AVX-512 VAES; `arm64`: 8-way ARMv8 Crypto; `-tags purego` portable fallback), canonical `arch:"aes128cbc"` / additive `aesKey`/`aesIv` wire support, `Template.FastPath()`, and `Template.CompactJSON()` (~81 B). |
+| **`fairplay`** | None (stdlib only) | Verified AES-128-CBC `(key, iv)` extraction from x86_64 and arm64 FairPlay white-box templates (3-block / 48 B fail-closed self-verification; returns an error if extraction or verification fails), runtime-dispatched multi-block hardware assembly kernels (`amd64`: 8-way AES-NI, 16-way AVX2 VAES, 32-way AVX-512 VAES; `arm64`: 8-way ARMv8 Crypto; `-tags purego` portable fallback), canonical `arch:"aes128cbc"` / additive `aesKey`/`aesIv` wire support, `Template.FastPath()`, and `Template.CompactJSON()` (~81 B). |
 | **`widevine`** | None (stdlib only) | Pure-Go Widevine L3 CDM (`DefaultDevice`, `ParseWVD`, `ParseWVDBase64`, `NewSession`, `NewSessionFromPSSH`, RSA-PSS-SHA1 challenge signing, RSA-OAEP-SHA1 + AES-CMAC + HMAC-SHA256 + AES-128-CBC license parsing). |
 | **`hls`** | None (stdlib only) | Unified Apple Music HLS master & media playlist parsing: audio stream selection (`ParseAudioMaster`, `PickAudio`, codec/bit-depth/sample-rate scoring), multi-DRM-safe FairPlay & Widevine AAC-LC media playlists (`ParseMediaPlaylist`, `ParseAACLCMedia`, RFC 8216 §4.3.2.2 implicit `#EXT-X-BYTERANGE` offsets), and animated-cover video playlists (`ParseVideoMaster`, `PickVideoByBounds`, `PickVideoByShortSide`, `ParseVideoMedia`). |
 | **`lyrics`** | None (stdlib only) | TTML parser and formatter for synced line, syllable (word-by-word), background vocal, translation, and romanization tracks (`ParseTTML`, `FormatLRC`, `FormatEnhancedLRC`, `FormatSRT`, `FormatTTML`). |
@@ -168,7 +168,7 @@
 
 ## Performance Benchmarks
 
-All decryption paths verify byte-for-byte plaintext parity against the original FairPlay white-box evaluator (and automatically fall back to white-box evaluation if a template ever fails 3-block self-verification).
+All decryption paths verify byte-for-byte plaintext parity against the original FairPlay white-box evaluator (`ParseTemplate` is fail-closed and returns an explicit error if a template fails AES extraction or 3-block self-verification).
 
 ### 1. Cross-Platform Hardware Assembly vs `-tags purego` (`go1.27.3`, `-benchmem -benchtime=500ms`)
 
@@ -198,7 +198,7 @@ Measured on the same host (AMD Ryzen 9 9900X 12C/24T, Linux x86_64, `CGO_ENABLED
 
 > **Fairness notes**:
 > - \* The 40 MiB batch fits inside the Ryzen 9 9900X 64 MiB L3 cache; DRAM-bound 1 MiB single/parallel benchmarks are shown in Table 1 (`15.1 GB/s` 1C / `25.7 GB/s` 24C).
-> - If an adversarial or future non-linear template ever triggers the pure-Go white-box fallback (`74.1 MB/s` at 64 KiB 1C), `Temari`'s LTO Rust white-box (`107.7 MB/s`) is ~1.45× faster on that fallback path.
+> - `fairplay.ParseTemplate` is fail-closed: an adversarial or future non-linear template that fails AES-128-CBC extraction or 3-block self-verification returns an explicit error instead of silently falling back to runtime white-box execution.
 > - Real-world wall-clock track latency still includes Apple's remote FairPlay license RTT (~0.4–1.4 s on cold miss) and CDN download time; these optimizations eliminate the local decryption, MP4 re-serialization, and key-transfer overhead.
 
 ---

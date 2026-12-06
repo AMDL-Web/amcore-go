@@ -11,10 +11,10 @@ package fairplay
 //
 // An arm64 template is therefore the white-box table, the frame image at the
 // capture site, the registers there, and the base addresses those registers were
-// observed against. Decryption is plain Go.
+// observed against. ParseTemplate runs arm64Block to extract and 3-block
+// self-verify the equivalent AES-128-CBC key and IV, then discards the frame.
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -47,25 +47,10 @@ type arm64Mem struct {
 	r1Idx                               [16]byte
 }
 
-// parseArm64Template reads the arm64 template shape the macOS backend serves from
-// /key: {"arch":"arm64","ctx":…,"frame":…,"x":[…31],"spBase":…,"ctxBase":…,
-// "blkBase":…}. ctx and frame are unpadded base64; the registers and bases are
-// hex strings, as wrapper-lite writes them.
-func parseArm64Template(body []byte) (*arm64Template, error) {
-	var raw struct {
-		Ctx     *string  `json:"ctx"`
-		Frame   *string  `json:"frame"`
-		X       []string `json:"x"`
-		SpBase  *string  `json:"spBase"`
-		CtxBase *string  `json:"ctxBase"`
-		BlkBase *string  `json:"blkBase"`
-	}
-	if err := json.Unmarshal(body, &raw); err != nil {
-		return nil, fmt.Errorf("parse arm64 key template: %w", err)
-	}
-	return parseArm64TemplateFields(raw.Ctx, raw.Frame, raw.X, raw.SpBase, raw.CtxBase, raw.BlkBase)
-}
-
+// parseArm64TemplateFields decodes the arm64 template fields the macOS backend
+// serves from /key: {"arch":"arm64","ctx":…,"frame":…,"x":[…31],"spBase":…,
+// "ctxBase":…,"blkBase":…}. ctx and frame are unpadded base64; the registers
+// and bases are hex strings, as wrapper-lite writes them.
 func parseArm64TemplateFields(ctxField, frameField *string, xFields []string, spBase, ctxBase, blkBase *string) (*arm64Template, error) {
 	if ctxField == nil || frameField == nil {
 		return nil, errors.New("arm64 key template has no ctx or frame")
@@ -112,51 +97,13 @@ func parseArm64TemplateFields(ctxField, frameField *string, xFields []string, sp
 	return t, nil
 }
 
-// scratchFrame is one frame image the lifted chain can work on. The chain writes
-// to its frame, so each sample needs one of its own; buffers are pooled, and a
-// buffer only needs a full copy the first time a template uses it — afterwards
-// restoring the slots the block writes is enough.
+// scratchFrame is a pooled frame image the lifted arm64 round chain writes to
+// during parse-time AES key extraction and 3-block self-verification.
 type scratchFrame struct {
 	frame []byte
-	owner *arm64Template
 }
 
 var framePool = sync.Pool{New: func() any { return &scratchFrame{frame: make([]byte, arm64FrameSize)} }}
-
-// decryptSampleArm64 runs sample's whole blocks through the lifted chain. Each
-// call starts from the template's frame and registers; the block buffer is the
-// sample itself, which the chain rewrites in place.
-func (t *Template) decryptSampleArm64(sample []byte) {
-	n := len(sample) / 16
-	if n == 0 {
-		return
-	}
-	a := t.arm64
-	scratch := framePool.Get().(*scratchFrame)
-	frame := scratch.frame
-	if scratch.owner != a {
-		copy(frame, a.frame)
-		scratch.owner = a
-	} else {
-		for _, off := range arm64FrameWritten {
-			copy(frame[off:off+8], a.frame[off:off+8])
-		}
-	}
-	m := arm64Mem{
-		frame:     frame,
-		ctx:       a.ctx,
-		blk:       sample[:n*16],
-		spBase:    a.bases.sp,
-		frameBase: a.bases.sp,
-		ctxBase:   a.bases.ctx,
-		blkBase:   a.bases.blk,
-		x:         a.x,
-	}
-	for i := 0; i < n; i++ {
-		arm64Block(&m)
-	}
-	framePool.Put(scratch)
-}
 
 // parseRegister64 reads a hex register or address; the arm64 state holds full
 // 64-bit pointers, unlike the x86 template's low-32-bit entries.
