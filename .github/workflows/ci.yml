@@ -59,7 +59,7 @@ jobs:
           while IFS= read -r f; do
             [ -z "$f" ] && continue
             case "$f" in
-              README.md|LICENSE|docs/*)
+              README.md|AGENTS.md|CLAUDE.md|LICENSE|docs/*)
                 ;;
               *)
                 code=true

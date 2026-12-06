@@ -62,11 +62,11 @@ func PlausibleSamples(predicate func([]byte) bool) func([][]byte) bool {
 	}
 }
 
-// PlausiblePrefixEnd returns the smallest prefix length of samples containing
+// plausiblePrefixEnd returns the smallest prefix length of samples containing
 // up to [DefaultPlausibleSampleCount] samples of length >=
 // [MinEncryptedSampleLen], matching the exact prefix inspected by
 // [PlausibleSamples].
-func PlausiblePrefixEnd(samples [][]byte) int {
+func plausiblePrefixEnd(samples [][]byte) int {
 	checked := 0
 	for i, s := range samples {
 		if len(s) < MinEncryptedSampleLen {
