@@ -189,41 +189,41 @@ func TestFindALACBodyEndBitFastParityFFmpeg(t *testing.T) {
 }
 
 func TestDecodeSmallBoxLimitAndPlausiblePrefixEnd(t *testing.T) {
-	// DecodeSmallBox rejects oversized metadata boxes without allocating.
+	// decodeSmallBox rejects oversized metadata boxes without allocating.
 	var scratch []byte
 	br := bufio.NewReader(bytes.NewReader(nil))
-	hdr := mp4ff.BoxHeader{Name: "moof", Size: MaxMetaBoxBytes + 1, Hdrlen: 8}
-	if _, err := DecodeSmallBox(br, hdr, 0, &scratch); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
-		t.Fatalf("DecodeSmallBox oversized err = %v, want exceeds limit", err)
+	hdr := mp4ff.BoxHeader{Name: "moof", Size: maxMetaBoxBytes + 1, Hdrlen: 8}
+	if _, err := decodeSmallBox(br, hdr, 0, &scratch); err == nil || !strings.Contains(err.Error(), "exceeds limit") {
+		t.Fatalf("decodeSmallBox oversized err = %v, want exceeds limit", err)
 	}
 	if len(scratch) != 0 {
 		t.Fatalf("scratch unexpectedly allocated %d bytes on rejected box", len(scratch))
 	}
 
-	// WriteBoxHeader round-trips 32-bit and 64-bit headers.
+	// writeBoxHeader round-trips 32-bit and 64-bit headers.
 	var b32 [8]byte
-	WriteBoxHeader(b32[:], mp4ff.BoxHeader{Name: "mdat", Size: 1024, Hdrlen: 8})
+	writeBoxHeader(b32[:], mp4ff.BoxHeader{Name: "mdat", Size: 1024, Hdrlen: 8})
 	if binary.BigEndian.Uint32(b32[:4]) != 1024 || string(b32[4:8]) != "mdat" {
-		t.Fatalf("WriteBoxHeader 32-bit = %x", b32)
+		t.Fatalf("writeBoxHeader 32-bit = %x", b32)
 	}
 	var b64 [16]byte
-	WriteBoxHeader(b64[:], mp4ff.BoxHeader{Name: "mdat", Size: 5 << 30, Hdrlen: 16})
+	writeBoxHeader(b64[:], mp4ff.BoxHeader{Name: "mdat", Size: 5 << 30, Hdrlen: 16})
 	if binary.BigEndian.Uint32(b64[:4]) != 1 || string(b64[4:8]) != "mdat" || binary.BigEndian.Uint64(b64[8:16]) != 5<<30 {
-		t.Fatalf("WriteBoxHeader 64-bit = %x", b64)
+		t.Fatalf("writeBoxHeader 64-bit = %x", b64)
 	}
 
-	// PlausiblePrefixEnd skips short samples and caps at DefaultPlausibleSampleCount.
+	// plausiblePrefixEnd skips short samples and caps at DefaultPlausibleSampleCount.
 	samples := make([][]byte, 20)
 	samples[0] = make([]byte, 4) // short, skipped
 	samples[1] = make([]byte, 8) // short, skipped
 	for i := 2; i < len(samples); i++ {
 		samples[i] = make([]byte, MinEncryptedSampleLen)
 	}
-	if got, want := PlausiblePrefixEnd(samples), 2+DefaultPlausibleSampleCount; got != want {
-		t.Fatalf("PlausiblePrefixEnd = %d, want %d", got, want)
+	if got, want := plausiblePrefixEnd(samples), 2+DefaultPlausibleSampleCount; got != want {
+		t.Fatalf("plausiblePrefixEnd = %d, want %d", got, want)
 	}
-	if got := PlausiblePrefixEnd(samples[:5]); got != 5 {
-		t.Fatalf("PlausiblePrefixEnd(short slice) = %d, want 5", got)
+	if got := plausiblePrefixEnd(samples[:5]); got != 5 {
+		t.Fatalf("plausiblePrefixEnd(short slice) = %d, want 5", got)
 	}
 }
 
