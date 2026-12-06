@@ -8,6 +8,7 @@ import (
 	"io"
 	"math/bits"
 	"os"
+	"unsafe"
 )
 
 // quickReadWindow bounds how much of an MP4 file [ScanALACPackets] buffers at
@@ -338,15 +339,403 @@ func scanALACPacketsWindow(ctx context.Context, window *sampleWindow, params *AL
 }
 
 func alacEndTagAt(packet []byte, bodyEnd int) bool {
-	reader := newALACBitReader(packet)
-	if err := reader.skip(bodyEnd); err != nil || reader.left() < 3 {
+	totalBits := len(packet) * 8
+	if bodyEnd < 0 || bodyEnd+3 > totalBits {
 		return false
 	}
-	tag, err := reader.show(3)
-	return err == nil && tag == 7
+	byteIdx := bodyEnd >> 3
+	v := uint16(packet[byteIdx]) << 8
+	if byteIdx+1 < len(packet) {
+		v |= uint16(packet[byteIdx+1])
+	}
+	return ((v << uint(bodyEnd&7)) >> 13) == 7
 }
 
 func findALACBodyEndBit(packet []byte, params *ALACParams) int {
+	if params.RiceLimit < 1 || params.RiceLimit > 32 {
+		return findALACBodyEndBitSlow(packet, params)
+	}
+	br := fastALACBitReader{
+		buf:       packet,
+		totalBits: len(packet) * 8,
+	}
+	channelsUsed := 0
+	lastEnd := -1
+	for br.left() >= 3 {
+		channels, isEnd, err := scanALACElementFast(&br, params)
+		if err != nil {
+			return -1
+		}
+		if isEnd {
+			return br.pos
+		}
+		lastEnd = br.pos
+		channelsUsed += channels
+		if channelsUsed >= int(params.Channels) {
+			return lastEnd
+		}
+	}
+	return lastEnd
+}
+
+type fastALACBitReader struct {
+	buf       []byte
+	totalBits int
+	pos       int
+}
+
+func (r *fastALACBitReader) left() int {
+	return r.totalBits - r.pos
+}
+
+func (r *fastALACBitReader) read(n int) (uint32, error) {
+	if n == 0 {
+		return 0, nil
+	}
+	if n < 0 || n > 32 || r.pos+n > r.totalBits {
+		return 0, errALACBitEOF
+	}
+	i := r.pos >> 3
+	var v uint64
+	if i+8 <= len(r.buf) {
+		v = binary.BigEndian.Uint64(r.buf[i:])
+	} else {
+		rem := len(r.buf) - i
+		for j := 0; j < rem; j++ {
+			v |= uint64(r.buf[i+j]) << uint(56-j*8)
+		}
+	}
+	out := uint32((v << (uint(r.pos&7) & 63)) >> (uint(64-n) & 63))
+	r.pos += n
+	return out, nil
+}
+
+func (r *fastALACBitReader) skip(n int) error {
+	if n < 0 || r.pos+n > r.totalBits {
+		return errALACBitEOF
+	}
+	r.pos += n
+	return nil
+}
+
+func scanALACElementFast(reader *fastALACBitReader, params *ALACParams) (int, bool, error) {
+	elem, err := reader.read(3)
+	if err != nil {
+		return 0, false, err
+	}
+	if elem == 7 {
+		return 0, true, nil
+	}
+	if elem > 1 && elem != 3 {
+		return 0, false, fmt.Errorf("mp4: unsupported ALAC element tag %d", elem)
+	}
+
+	channels := 1
+	if elem == 1 {
+		channels = 2
+	}
+	if err := reader.skip(16); err != nil {
+		return 0, false, err
+	}
+	headerFlags, err := reader.read(4)
+	if err != nil {
+		return 0, false, err
+	}
+	hasSize := (headerFlags >> 3) & 1
+	extraBits := int((headerFlags>>1)&3) << 3
+	notCompressed := headerFlags & 1
+
+	bps := int(params.SampleSize) - extraBits + channels - 1
+	if bps < 1 || bps > 32 {
+		return 0, false, fmt.Errorf("mp4: bad ALAC bits-per-sample %d", bps)
+	}
+	outputSamples := params.MaxSamplesPerFrame
+	if hasSize != 0 {
+		outputSamples, err = reader.read(32)
+		if err != nil {
+			return 0, false, err
+		}
+	}
+	if outputSamples == 0 || outputSamples > params.MaxSamplesPerFrame {
+		return 0, false, fmt.Errorf("mp4: bad ALAC output samples %d", outputSamples)
+	}
+
+	if notCompressed != 0 {
+		need64 := int64(outputSamples) * int64(channels) * int64(params.SampleSize)
+		if need64 < 0 || need64 > int64(reader.left()) {
+			return 0, false, errALACBitEOF
+		}
+		return channels, false, reader.skip(int(need64))
+	}
+
+	if err := reader.skip(16); err != nil {
+		return 0, false, err
+	}
+	var riceHistoryMultipliers [2]uint32
+	for ch := 0; ch < channels; ch++ {
+		hdr, err := reader.read(16)
+		if err != nil {
+			return 0, false, err
+		}
+		lpcQuant := (hdr >> 8) & 0x0f
+		riceMult := (hdr >> 5) & 0x07
+		lpcOrder := hdr & 0x1f
+		if lpcQuant == 0 || lpcOrder >= params.MaxSamplesPerFrame {
+			return 0, false, errors.New("mp4: bad ALAC LPC header")
+		}
+		if err := reader.skip(int(lpcOrder) * 16); err != nil {
+			return 0, false, err
+		}
+		riceHistoryMultipliers[ch] = riceMult
+	}
+	if extraBits != 0 {
+		need64 := int64(outputSamples) * int64(channels) * int64(extraBits)
+		if need64 < 0 || need64 > int64(reader.left()) {
+			return 0, false, errALACBitEOF
+		}
+		if err := reader.skip(int(need64)); err != nil {
+			return 0, false, err
+		}
+	}
+	for ch := 0; ch < channels; ch++ {
+		riceMult := (riceHistoryMultipliers[ch] * uint32(params.RiceHistoryMult)) / 4
+		nextPos, err := skipALACRiceFast(reader.buf, reader.pos, reader.totalBits, int(outputSamples), bps, riceMult, params)
+		if err != nil {
+			return 0, false, err
+		}
+		reader.pos = nextPos
+	}
+	return channels, false, nil
+}
+
+// skipALACRiceHot is a leaf function with minimal live registers so Go's
+// register allocator keeps loop state in GPRs with zero stack spills. Caller
+// guarantees signModifier == 0, fastBitLimit == (len(buf)-8)*8 >= 0,
+// 1 <= limit < 32, and 1 <= bps <= 32, so every iteration has at least 57
+// readable bits (enough for the worst-case 9+32=41 bit escape scalar) without
+// per-sample slice bounds checks.
+//
+//go:noinline
+func skipALACRiceHot(
+	basePtr unsafe.Pointer,
+	pos, fastBitLimit, rem, bps, limit int,
+	history, riceMult uint32,
+) (outPos, outRem int, outHistory uint32, zeroRun bool) {
+	for rem > 0 && pos <= fastBitLimit {
+		w := binary.BigEndian.Uint64((*(*[8]byte)(unsafe.Add(basePtr, uintptr(pos>>3))))[:]) << (uint(pos) & 7)
+
+		k := bits.Len32((history>>9)+3) - 1
+		if k > limit {
+			k = limit
+		}
+		decay := history - ((history * riceMult) >> 9)
+		ones := bits.LeadingZeros64(^w)
+
+		var x uint32
+		if ones > 8 {
+			x = uint32((w << 9) >> (uint(64-bps) & 63))
+			pos += 9 + bps
+		} else {
+			prefix := ones + 1
+			// Also exact for k == 1: suffix is 0 or 1 so suffix > 1 is false,
+			// x = (ones<<1)-ones = ones, and pos += prefix + 1 - 1 = prefix.
+			suffix := uint32((w << (uint(prefix) & 63)) >> (uint(64-k) & 63))
+			x = (uint32(ones) << (uint(k) & 31)) - uint32(ones)
+			if suffix > 1 {
+				x += suffix - 1
+				pos += prefix + k
+			} else {
+				pos += prefix + k - 1
+			}
+		}
+
+		if x > 0xffff {
+			history = 0xffff
+		} else {
+			history = decay + x*riceMult
+		}
+		if history < 128 && rem > 1 {
+			return pos, rem, history, true
+		}
+		rem--
+	}
+	return pos, rem, history, false
+}
+
+func skipALACRiceFast(buf []byte, pos, totalBits, samples, bps int, riceHistoryMultiplier uint32, params *ALACParams) (int, error) {
+	history := uint32(params.RiceInitialHistory)
+	signModifier := uint32(0)
+	limit := int(params.RiceLimit)
+	fastBitLimit := (len(buf) - 8) * 8
+
+	i := 0
+	if fastBitLimit >= 0 && limit < 32 {
+		basePtr := unsafe.Pointer(unsafe.SliceData(buf))
+		for i < samples && pos <= fastBitLimit {
+			var zeroRun bool
+			if signModifier != 0 {
+				// Peel the single sample with signModifier == 1 immediately
+				// following a zero-run so skipALACRiceHot never carries it.
+				k := bits.Len32((history>>9)+3) - 1
+				if k > limit {
+					k = limit
+				}
+				x, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k, bps)
+				if err != nil {
+					return 0, err
+				}
+				pos = nextPos
+				x += signModifier
+				signModifier = 0
+				if x > 0xffff {
+					history = 0xffff
+				} else {
+					history = history + x*riceHistoryMultiplier - ((history * riceHistoryMultiplier) >> 9)
+				}
+				zeroRun = history < 128 && i+1 < samples
+				if !zeroRun {
+					i++
+					continue
+				}
+			} else {
+				var rem int
+				pos, rem, history, zeroRun = skipALACRiceHot(
+					basePtr, pos, fastBitLimit, samples-i, bps, limit,
+					history, riceHistoryMultiplier,
+				)
+				i = samples - rem
+				if !zeroRun {
+					break
+				}
+			}
+			// Zero-run handling (history < 128 && i+1 < samples).
+			var hLog int
+			if history != 0 {
+				hLog = bits.Len32(history) - 1
+			}
+			k2 := 7 - hLog + int((history+16)>>6)
+			if k2 > limit {
+				k2 = limit
+			}
+			blockSize, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k2, 16)
+			if err != nil {
+				return 0, err
+			}
+			pos = nextPos
+			if blockSize > 0 {
+				if int(blockSize) >= samples-i {
+					blockSize = uint32(samples - i - 1)
+				}
+				i += int(blockSize)
+			}
+			if blockSize <= 0xffff {
+				signModifier = 1
+			}
+			history = 0
+			i++
+		}
+	}
+
+	for i < samples {
+		k := bits.Len32((history>>9)+3) - 1
+		if k > limit {
+			k = limit
+		}
+		x, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k, bps)
+		if err != nil {
+			return 0, err
+		}
+		pos = nextPos
+		x += signModifier
+		signModifier = 0
+		if x > 0xffff {
+			history = 0xffff
+		} else {
+			history = history + x*riceHistoryMultiplier - ((history * riceHistoryMultiplier) >> 9)
+		}
+		if history < 128 && i+1 < samples {
+			var hLog int
+			if history != 0 {
+				hLog = bits.Len32(history) - 1
+			}
+			k2 := 7 - hLog + int((history+16)>>6)
+			if k2 > limit {
+				k2 = limit
+			}
+			blockSize, nextPos, err := decodeALACScalarExact(buf, pos, totalBits, k2, 16)
+			if err != nil {
+				return 0, err
+			}
+			pos = nextPos
+			if blockSize > 0 {
+				if int(blockSize) >= samples-i {
+					blockSize = uint32(samples - i - 1)
+				}
+				i += int(blockSize)
+			}
+			if blockSize <= 0xffff {
+				signModifier = 1
+			}
+			history = 0
+		}
+		i++
+	}
+	return pos, nil
+}
+
+func decodeALACScalarExact(buf []byte, pos, totalBits, k, bps int) (uint32, int, error) {
+	left := totalBits - pos
+	byteIdx := pos >> 3
+	var v uint64
+	if byteIdx+8 <= len(buf) {
+		v = binary.BigEndian.Uint64(buf[byteIdx:])
+	} else {
+		rem := len(buf) - byteIdx
+		for j := 0; j < rem; j++ {
+			v |= uint64(buf[byteIdx+j]) << uint(56-j*8)
+		}
+	}
+	w := v << (uint(pos) & 7)
+	ones := bits.LeadingZeros64(^w)
+	if ones > 8 {
+		if left < 9+bps {
+			return 0, pos, errALACBitEOF
+		}
+		p2 := pos + 9
+		i2 := p2 >> 3
+		var v2 uint64
+		if i2+8 <= len(buf) {
+			v2 = binary.BigEndian.Uint64(buf[i2:])
+		} else {
+			rem := len(buf) - i2
+			for j := 0; j < rem; j++ {
+				v2 |= uint64(buf[i2+j]) << uint(56-j*8)
+			}
+		}
+		val := uint32((v2 << (uint(p2) & 7)) >> (uint(64-bps) & 63))
+		return val, p2 + bps, nil
+	}
+	prefix := ones + 1
+	if prefix > left {
+		return 0, pos, errALACBitEOF
+	}
+	x := uint32(ones)
+	if k == 1 {
+		return x, pos + prefix, nil
+	}
+	if k < 1 || k > 32 || prefix+k > left {
+		return 0, pos, errALACBitEOF
+	}
+	suffix := uint32((w << (uint(prefix) & 63)) >> (uint(64-k) & 63))
+	x = (x << (uint(k) & 31)) - x
+	if suffix > 1 {
+		x += suffix - 1
+		return x, pos + prefix + k, nil
+	}
+	return x, pos + prefix + k - 1, nil
+}
+
+func findALACBodyEndBitSlow(packet []byte, params *ALACParams) int {
 	reader := newALACBitReader(packet)
 	channelsUsed := 0
 	lastEnd := -1
