@@ -3,7 +3,7 @@ module github.com/AMDL-Web/amcore-go/player
 go 1.27.3
 
 require (
-	github.com/AMDL-Web/amcore-go v0.1.3
+	github.com/AMDL-Web/amcore-go v0.2.1
 	github.com/ebitengine/purego v0.11.1
 	github.com/egoist/mygo v0.11.1
 	github.com/tetratelabs/wazero v1.12.0
