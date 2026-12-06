@@ -1,5 +1,5 @@
-github.com/AMDL-Web/amcore-go v0.2.0 h1:rMUzF4sP+qFYafkvboNTnaN8w9Vdr9Aj04B49nE7t3w=
-github.com/AMDL-Web/amcore-go v0.2.0/go.mod h1:pHDvx0YzYtgMGJhVPTSVp1DnfDH9yAwIlZwo7eojqsk=
+github.com/AMDL-Web/amcore-go v0.2.1 h1:QhpsGQWJRcrbQFzl/kveGBk1qaYeqdSju1e/9tnv1X0=
+github.com/AMDL-Web/amcore-go v0.2.1/go.mod h1:pHDvx0YzYtgMGJhVPTSVp1DnfDH9yAwIlZwo7eojqsk=
 github.com/Eyevinn/mp4ff v0.62.0 h1:Vx4U0xUfSdcwEgw1wBbTZ53+yZhlJpT7eIAkLUDaxmM=
 github.com/Eyevinn/mp4ff v0.62.0/go.mod h1:97zsDIJUiDTYqKpqq/b1K9foamxXmvsgE4GdPrPK3ks=
 github.com/go-test/deep v1.1.0 h1:WOcxcdHcvdgThNXjw0t76K42FXTU7HpNQWHpA2HHNlg=
