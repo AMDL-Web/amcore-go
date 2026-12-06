@@ -5,7 +5,9 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"math/rand"
 	"testing"
 )
@@ -74,9 +76,6 @@ func TestGoldenExtractsVerifiedAESCBCAndCompactRoundTrip(t *testing.T) {
 	if !tmpl.FastPath() {
 		t.Fatal("expected golden template to activate verified AES-128-CBC fast path")
 	}
-	if tmpl.x86 != nil || tmpl.arm64 != nil {
-		t.Fatal("expected heavyweight white-box state to be discarded after verification")
-	}
 
 	compact, ok := tmpl.CompactJSON()
 	if !ok {
@@ -113,23 +112,36 @@ func TestGoldenExtractsVerifiedAESCBCAndCompactRoundTrip(t *testing.T) {
 	tmpl3.DecryptSample(buf3)
 	checkPlain(t, buf3, g.pt)
 
-	// Verify malformed compact templates fail cleanly.
+	// Verify malformed compact and additive templates fail cleanly.
 	for _, bad := range []string{
 		`{"arch":"aes128cbc"}`,
 		`{"arch":"aes128cbc","key":"AAAA","iv":"AAAAAAAAAAAAAAAAAAAAAA"}`,
 		`{"arch":"aes128cbc","key":"AAAAAAAAAAAAAAAAAAAAAA","iv":"AAAA"}`,
 		`{"arch":"aes128cbc","key":"***","iv":"AAAAAAAAAAAAAAAAAAAAAA"}`,
+		`{"aesKey":"***","aesIv":"AAAAAAAAAAAAAAAAAAAAAA"}`,
+		`{"aesKey":"AAAA","aesIv":"AAAAAAAAAAAAAAAAAAAAAA"}`,
 	} {
 		if _, err := ParseTemplate([]byte(bad)); err == nil {
 			t.Errorf("ParseTemplate(%s) succeeded, want error", bad)
 		}
 	}
+
+	// Zero-value and nil Templates must report FastPath=false, CompactJSON=false,
+	// and handle DecryptSample safely without panicking.
+	var zero Template
+	if zero.FastPath() {
+		t.Fatal("zero-value Template reported FastPath=true")
+	}
+	if _, ok := zero.CompactJSON(); ok {
+		t.Fatal("zero-value Template returned CompactJSON")
+	}
+	scratch := bytes.Clone(g.ct[:32])
+	zero.DecryptSample(scratch)
+	(*Template)(nil).DecryptSample(scratch)
 }
 
-func TestWhiteBoxFallbackWhenNonLinearTable(t *testing.T) {
-	// Mutate a single byte of the golden template's input table so GF(2)
-	// linearity fails; ParseTemplate must cleanly fall back to the x86 white-box
-	// rounds and still match white-box execution byte-for-byte.
+func mutateGoldenCtx(t *testing.T, mutate func(ctx []byte)) []byte {
+	t.Helper()
 	g := loadGolden(t)
 	var m map[string]any
 	if err := json.Unmarshal(g.template, &m); err != nil {
@@ -139,24 +151,132 @@ func TestWhiteBoxFallbackWhenNonLinearTable(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	ctxBytes[0x4180+1] ^= 0x01 // break GF(2) linearity
+	mutate(ctxBytes)
 	m["ctx"] = base64.RawStdEncoding.EncodeToString(ctxBytes)
 	mutated, err := json.Marshal(m)
 	if err != nil {
 		t.Fatal(err)
 	}
-	tmpl := mustParse(t, mutated)
-	if tmpl.FastPath() {
-		t.Fatal("mutated non-linear template unexpectedly activated AES fast path")
+	return mutated
+}
+
+func TestParseTemplateFailsClosedOnX86ExtractFailure(t *testing.T) {
+	t.Run("non-linear input table", func(t *testing.T) {
+		mutated := mutateGoldenCtx(t, func(ctx []byte) {
+			ctx[0x4180+1] ^= 0x01 // break GF(2) linearity
+		})
+		tmpl, err := ParseTemplate(mutated)
+		if !errors.Is(err, ErrAESExtractFailed) {
+			t.Fatalf("ParseTemplate err = %v, want errors.Is(_, ErrAESExtractFailed)", err)
+		}
+		if tmpl != nil {
+			t.Fatal("ParseTemplate returned non-nil Template on extraction failure")
+		}
+	})
+
+	t.Run("corrupted Td0 table", func(t *testing.T) {
+		mutated := mutateGoldenCtx(t, func(ctx []byte) {
+			// Corrupt all 4 byte lanes of Td0 word 0 so no lane matches 0x0e*InvSBox.
+			for i := range 4 {
+				ctx[19136+i] ^= 0x01
+			}
+		})
+		tmpl, err := ParseTemplate(mutated)
+		if !errors.Is(err, ErrAESExtractFailed) {
+			t.Fatalf("ParseTemplate err = %v, want errors.Is(_, ErrAESExtractFailed)", err)
+		}
+		if tmpl != nil {
+			t.Fatal("ParseTemplate returned non-nil Template on Td extraction failure")
+		}
+	})
+}
+
+func TestParseTemplateFailsClosedOnX86VerifyFailure(t *testing.T) {
+	// Mutate a Round-3 Td table byte (0x46a0) that is not read by buildLinearMaps,
+	// findTdCin, or Round-1 key extraction, so AES extraction succeeds and the
+	// 3-block white-box self-verification detects the mismatch and fails closed.
+	mutated := mutateGoldenCtx(t, func(ctx []byte) {
+		for i := 0; i < 1024; i++ {
+			ctx[0x46a0+i] ^= 0xff
+		}
+	})
+	tmpl, err := ParseTemplate(mutated)
+	if !errors.Is(err, ErrAESVerifyFailed) {
+		t.Fatalf("ParseTemplate err = %v, want errors.Is(_, ErrAESVerifyFailed)", err)
 	}
-	if tmpl.x86 == nil {
-		t.Fatal("mutated template did not retain x86 white-box fallback")
+	if tmpl != nil {
+		t.Fatal("ParseTemplate returned non-nil Template on self-verification failure")
 	}
-	if _, ok := tmpl.CompactJSON(); ok {
-		t.Fatal("white-box fallback unexpectedly returned CompactJSON")
+}
+
+func TestParseTemplateFailsClosedOnArm64ExtractFailure(t *testing.T) {
+	const spBase uint64 = 0x10000
+	makeArm64JSON := func(frame []byte) []byte {
+		t.Helper()
+		ctx := make([]byte, arm64CtxSize)
+		regs := make([]string, 31)
+		for i := range regs {
+			regs[i] = "0x0"
+		}
+		raw, err := json.Marshal(map[string]any{
+			"arch":    "arm64",
+			"ctx":     base64.RawStdEncoding.EncodeToString(ctx),
+			"frame":   base64.RawStdEncoding.EncodeToString(frame),
+			"x":       regs,
+			"spBase":  "0x10000",
+			"ctxBase": "0x20000",
+			"blkBase": "0x30000",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return raw
 	}
-	buf := bytes.Clone(g.ct[:64])
-	tmpl.DecryptSample(buf) // must not panic
+
+	t.Run("invalid input table pointer", func(t *testing.T) {
+		frame := make([]byte, arm64FrameSize)
+		tmpl, err := ParseTemplate(makeArm64JSON(frame))
+		if !errors.Is(err, ErrAESExtractFailed) {
+			t.Fatalf("ParseTemplate err = %v, want errors.Is(_, ErrAESExtractFailed)", err)
+		}
+		if tmpl != nil {
+			t.Fatal("ParseTemplate returned non-nil Template on arm64 pointer failure")
+		}
+	})
+
+	t.Run("non-linear input/output tables", func(t *testing.T) {
+		frame := make([]byte, arm64FrameSize)
+		binary.LittleEndian.PutUint64(frame[0x2418:], spBase+0x3000)
+		binary.LittleEndian.PutUint64(frame[0x2410:], spBase+0x3100)
+		// All zeros in tIn/tOut -> non-bijective.
+		tmpl, err := ParseTemplate(makeArm64JSON(frame))
+		if !errors.Is(err, ErrAESExtractFailed) {
+			t.Fatalf("ParseTemplate err = %v, want errors.Is(_, ErrAESExtractFailed)", err)
+		}
+		if tmpl != nil {
+			t.Fatal("ParseTemplate returned non-nil Template on arm64 non-linear table")
+		}
+	})
+
+	t.Run("missing Td mask", func(t *testing.T) {
+		frame := make([]byte, arm64FrameSize)
+		binary.LittleEndian.PutUint64(frame[0x2418:], spBase+0x3000)
+		binary.LittleEndian.PutUint64(frame[0x2410:], spBase+0x3100)
+		for i := range 256 {
+			frame[0x3000+i] = byte(i)
+			frame[0x3100+i] = byte(i)
+		}
+		for i, slot := range []uint32{0x26f0, 0x2730, 0x26f8, 0x2710} {
+			binary.LittleEndian.PutUint64(frame[slot:], spBase+0x4000+uint64(i)*1024)
+		}
+		tmpl, err := ParseTemplate(makeArm64JSON(frame))
+		if !errors.Is(err, ErrAESExtractFailed) {
+			t.Fatalf("ParseTemplate err = %v, want errors.Is(_, ErrAESExtractFailed)", err)
+		}
+		if tmpl != nil {
+			t.Fatal("ParseTemplate returned non-nil Template on arm64 missing Td mask")
+		}
+	})
 }
 
 func BenchmarkParseTemplate(b *testing.B) {

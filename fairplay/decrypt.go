@@ -1,21 +1,14 @@
 package fairplay
 
 // DecryptSample decrypts sample in place: the 16-byte-aligned prefix runs
-// through the verified AES-128-CBC fast path (or white-box fallback), leaving
-// any shorter tail unchanged. Safe for concurrent use; each call starts from
-// the template's initial CBC state.
+// through the verified AES-128-CBC fast path, leaving any shorter tail
+// unchanged. Safe for concurrent use; each call starts from the template's
+// initial CBC state.
 func (t *Template) DecryptSample(sample []byte) {
-	if t.aes != nil {
-		t.aes.decryptSample(sample)
+	if t == nil || t.aes == nil {
 		return
 	}
-	if t.arm64 != nil {
-		t.decryptSampleArm64(sample)
-		return
-	}
-	if t.x86 != nil {
-		decryptSampleX86(&t.x86.ctx, &t.x86.stInit, t.x86.r1, sample)
-	}
+	t.aes.decryptSample(sample)
 }
 
 func decryptSampleX86(ctx *ctxTable, stInit *state, r1 r1Entry, sample []byte) {
