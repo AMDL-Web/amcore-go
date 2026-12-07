@@ -141,13 +141,19 @@ func (s ALACPacketInspection) InvisibleDamagedEscape() bool {
 }
 
 // NeedsRepair reports whether patching TYPE_END and zeroing trailing pad bits
-// in place can restore canonical decodability: either TYPE_END is missing (any
-// frame) or an uncompressed escape frame has dirty trailing pad bits.
+// in place can normalize the packet: either TYPE_END is missing (any packet
+// with at least 3 trailing bits; note that restoring TYPE_END does not remove
+// excess trailing bytes past the 8-bit ceiling checked by [CleanTerminator])
+// or an uncompressed escape frame within the 8-bit padding ceiling has dirty
+// trailing pad bits.
 func (s ALACPacketInspection) NeedsRepair() bool {
-	if s.BodyEndBit < 0 || s.TrailingPadBits < 0 || s.TrailingPadBits > 8 {
+	if s.BodyEndBit < 0 || s.TrailingPadBits < 0 {
 		return false
 	}
-	return !s.HasEndTag || (s.IsEscape && !s.CleanPadding)
+	if !s.HasEndTag {
+		return true
+	}
+	return s.IsEscape && !s.CleanPadding && s.TrailingPadBits <= 8
 }
 
 // CleanTerminator reports whether the packet closes with a valid TYPE_END
@@ -327,6 +333,7 @@ func RepairALAC(song []byte) ([]byte, ALACRepairReport, error) {
 		if report.SamplesPerFrame == 0 {
 			report.SamplesPerFrame = track.params.MaxSamplesPerFrame
 		}
+		packetBase := report.TotalPackets
 		report.TotalPackets += len(track.locs)
 		for i, loc := range track.locs {
 			if loc.Size <= 0 || loc.Offset < 0 || loc.Offset+int64(loc.Size) > int64(len(repaired)) {
@@ -352,7 +359,7 @@ func RepairALAC(song []byte) ([]byte, ALACRepairReport, error) {
 				}
 			}
 			if damagedEscape || patched {
-				report.DamagedFrameIndices = append(report.DamagedFrameIndices, i+1)
+				report.DamagedFrameIndices = append(report.DamagedFrameIndices, packetBase+i+1)
 			}
 		}
 	}
