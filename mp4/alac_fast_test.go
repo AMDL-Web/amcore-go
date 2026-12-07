@@ -227,6 +227,58 @@ func TestDecodeSmallBoxLimitAndPlausiblePrefixEnd(t *testing.T) {
 	}
 }
 
+func TestInspectALACPacketFFmpegEscapeFramesAndParity(t *testing.T) {
+	if _, err := exec.LookPath("ffmpeg"); err != nil {
+		t.Skip("ffmpeg not available")
+	}
+	for _, tc := range []struct {
+		name       string
+		sampleRate int
+		sampleFmt  string
+	}{
+		{"16bit-44.1k", 44100, "s16p"},
+		{"24bit-48k", 48000, "s32p"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("ffmpeg",
+				"-v", "error",
+				"-f", "lavfi", "-i", "anoisesrc=d=1.2:c=white:a=0.8:r="+strconv.Itoa(tc.sampleRate),
+				"-ac", "2",
+				"-c:a", "alac",
+				"-compression_level", "0",
+				"-sample_fmt", tc.sampleFmt,
+				"-movflags", "+frag_keyframe+empty_moov+default_base_moof",
+				"-f", "mp4",
+				"pipe:1",
+			)
+			raw, err := cmd.Output()
+			if err != nil {
+				t.Fatalf("ffmpeg escape ALAC failed: %v", err)
+			}
+			pkts, params := extractALACPacketsFromFMP4(t, raw)
+			if len(pkts) == 0 {
+				t.Fatal("expected ALAC escape packets")
+			}
+			for i, pkt := range pkts {
+				fastEnd, fastEsc := findALACBodyEnd(pkt, &params)
+				slowEnd, slowEsc := findALACBodyEndSlow(pkt, &params)
+				if fastEnd != slowEnd || fastEsc != slowEsc {
+					t.Fatalf("pkt %d parity mismatch: fast=(%d,%v) slow=(%d,%v)", i, fastEnd, fastEsc, slowEnd, slowEsc)
+				}
+				st := InspectALACPacket(pkt, params)
+				if !st.Valid() || !st.IsEscape || !st.CleanTerminator() || st.DamagedEscape() || st.NeedsRepair() {
+					t.Fatalf("pkt %d (len=%d) unexpected inspection: %+v", i, len(pkt), st)
+				}
+			}
+			if allocs := testing.AllocsPerRun(20, func() {
+				_ = InspectALACPacket(pkts[0], params)
+			}); allocs != 0 {
+				t.Fatalf("InspectALACPacket allocs/op = %v, want 0", allocs)
+			}
+		})
+	}
+}
+
 func BenchmarkFindALACBodyEndBit(b *testing.B) {
 	if _, err := exec.LookPath("ffmpeg"); err != nil {
 		b.Skip("ffmpeg not available")

@@ -96,11 +96,126 @@ func InspectMP4Layout(r io.ReaderAt, size int64) (MP4Layout, error) {
 	return out, nil
 }
 
+// ALACPacketInspection describes the parsed bitstream status of a single ALAC
+// packet. It distinguishes ordinary compressed frames from uncompressed escape
+// frames (notCompressed=1), which are susceptible to Apple Music's server-side
+// 4-byte tail overwrite bug where the last 23 bits of PCM audio plus the 3-bit
+// TYPE_END and 6 zero pad bits are clobbered by heap metadata.
+type ALACPacketInspection struct {
+	// BodyEndBit is the bit offset immediately after the last channel element,
+	// or -1 if the packet does not parse as valid ALAC.
+	BodyEndBit int
+	// IsEscape reports whether any channel element in the packet uses ALAC's
+	// uncompressed PCM escape mode (notCompressed=1).
+	IsEscape bool
+	// HasEndTag reports whether a 3-bit TYPE_END (0b111) element starts at
+	// BodyEndBit.
+	HasEndTag bool
+	// TrailingPadBits is the number of bits remaining after TYPE_END
+	// (len(packet)*8 - (BodyEndBit + 3)), or -1 if BodyEndBit < 0 or fewer than
+	// 3 bits remain.
+	TrailingPadBits int
+	// CleanPadding reports whether TrailingPadBits is within [0, 8] and every
+	// trailing pad bit after TYPE_END is zero.
+	CleanPadding bool
+}
+
+// Valid reports whether the packet parsed cleanly as ALAC.
+func (s ALACPacketInspection) Valid() bool { return s.BodyEndBit >= 0 }
+
+// DamagedEscape reports whether this is an uncompressed escape frame whose
+// tail does not match canonical ALAC encoding (TYPE_END 0b111 followed solely
+// by zero padding bits). This catches both missing END tags and "invisible"
+// corruption where overwritten tail bytes happen to leave 0b111 in the END
+// slot with non-zero trailing pad bits — frames that FFmpeg decodes silently
+// even though their final PCM sample was overwritten upstream.
+func (s ALACPacketInspection) DamagedEscape() bool {
+	return s.BodyEndBit >= 0 && s.IsEscape && (!s.HasEndTag || !s.CleanPadding)
+}
+
+// InvisibleDamagedEscape reports whether this is a damaged escape frame whose
+// TYPE_END bits still happen to read 0b111 (passing FFmpeg and naive END-tag
+// checks) while its trailing pad bits are non-zero.
+func (s ALACPacketInspection) InvisibleDamagedEscape() bool {
+	return s.DamagedEscape() && s.HasEndTag
+}
+
+// NeedsRepair reports whether patching TYPE_END and zeroing trailing pad bits
+// in place can restore canonical decodability: either TYPE_END is missing (any
+// frame) or an uncompressed escape frame has dirty trailing pad bits.
+func (s ALACPacketInspection) NeedsRepair() bool {
+	if s.BodyEndBit < 0 || s.TrailingPadBits < 0 || s.TrailingPadBits > 8 {
+		return false
+	}
+	return !s.HasEndTag || (s.IsEscape && !s.CleanPadding)
+}
+
+// CleanTerminator reports whether the packet closes with a valid TYPE_END
+// element within 8 trailing pad bits (and, for escape frames, all-zero
+// trailing padding).
+func (s ALACPacketInspection) CleanTerminator() bool {
+	if s.BodyEndBit < 0 || !s.HasEndTag || s.TrailingPadBits < 0 || s.TrailingPadBits > 8 {
+		return false
+	}
+	if s.IsEscape {
+		return s.CleanPadding
+	}
+	return true
+}
+
+// ALACRepairReport summarizes the ALAC packets inspected and patched by
+// [RepairALAC].
+//
+// Patching TYPE_END and zeroing trailing pad bits restores decodability for
+// strict decoders (such as FFmpeg and foobar2000), not the original PCM
+// samples. On Apple Music's affected escape frames, the last 4 bytes
+// (containing 23 bits of the final sample plus END/padding) were overwritten
+// server-side before distribution and cannot be recovered from the delivered
+// file.
+type ALACRepairReport struct {
+	// PatchedPackets is the total number of packets whose terminator or
+	// trailing pad bits were rewritten.
+	PatchedPackets int
+	// DamagedEscapeFrames is the number of uncompressed escape frames that
+	// exhibited tail corruption (missing TYPE_END or non-zero trailing padding).
+	DamagedEscapeFrames int
+	// InvisibleDamagedFrames is the subset of DamagedEscapeFrames whose
+	// overwritten tail still left 0b111 in the TYPE_END slot with non-zero pad
+	// bits.
+	InvisibleDamagedFrames int
+	// DamagedFrameIndices holds the 1-based packet indices of damaged escape
+	// frames (or patched non-escape frames), in ascending order.
+	DamagedFrameIndices []int
+	// TotalPackets is the total number of ALAC packets inspected.
+	TotalPackets int
+	// SamplesPerFrame is MaxSamplesPerFrame from the ALAC magic cookie
+	// (typically 4096), used with sample rate to estimate timestamps.
+	SamplesPerFrame uint32
+}
+
+// InspectALACPacket parses packet according to params and classifies its
+// bitstream terminator and escape-frame tail health with zero allocations.
+func InspectALACPacket(packet []byte, params ALACParams) ALACPacketInspection {
+	return inspectALACPacket(packet, &params)
+}
+
+// PatchALACPacketTerminator writes the 3-bit TYPE_END (0b111) element at
+// bodyEndBit in packet and zeroes every trailing pad bit. It returns false if
+// bodyEndBit is negative or fewer than 3 bits remain in packet.
+//
+// Patching TYPE_END restores decodability for strict decoders, not the
+// original PCM samples when Apple's server-side escape-frame bug overwrote the
+// final 4 bytes upstream.
+func PatchALACPacketTerminator(packet []byte, bodyEndBit int) bool {
+	return patchALACTerminator(packet, 0, len(packet), bodyEndBit)
+}
+
 // FindALACBodyEndBit parses packet according to params and returns the bit
 // offset immediately after the last channel element, or -1 if packet does not
 // parse as valid ALAC.
 func FindALACBodyEndBit(packet []byte, params ALACParams) int {
-	return findALACBodyEndBit(packet, &params)
+	bodyEnd, _ := findALACBodyEnd(packet, &params)
+	return bodyEnd
 }
 
 // HasALACEndTag reports whether an ALAC TYPE_END element (0b111) starts at
@@ -189,38 +304,75 @@ type alacTrackData struct {
 	locs   []SampleLocation
 }
 
-// RepairALACTerminators inspects every ALAC audio track in song (a complete
-// flattened MP4/M4A) and patches any ALAC packet lacking a trailing TYPE_END
-// (0b111) element, zeroing remaining pad bits. It returns a repaired copy of
-// song and the number of patched packets. Non-ALAC MP4s are returned unchanged
-// with patched == 0.
-func RepairALACTerminators(song []byte) ([]byte, int, error) {
+// RepairALAC inspects every ALAC audio track in song (a complete flattened
+// MP4/M4A), patches any packet lacking a trailing TYPE_END (0b111) element or
+// any uncompressed escape frame with non-zero trailing pad bits, and returns a
+// repaired copy along with a detailed [ALACRepairReport]. Non-ALAC MP4s are
+// returned unchanged with an empty report.
+//
+// Patching restores decodability for strict decoders, not the original PCM
+// samples on upstream-damaged Apple Music escape frames.
+func RepairALAC(song []byte) ([]byte, ALACRepairReport, error) {
 	tracks, err := findALACRepairTracks(song)
 	if err != nil {
-		return nil, 0, err
+		return nil, ALACRepairReport{}, err
 	}
 	if len(tracks) == 0 {
-		return append([]byte(nil), song...), 0, nil
+		return append([]byte(nil), song...), ALACRepairReport{}, nil
 	}
 
 	repaired := append([]byte(nil), song...)
-	patched := 0
+	var report ALACRepairReport
 	for _, track := range tracks {
-		for _, loc := range track.locs {
+		if report.SamplesPerFrame == 0 {
+			report.SamplesPerFrame = track.params.MaxSamplesPerFrame
+		}
+		report.TotalPackets += len(track.locs)
+		for i, loc := range track.locs {
 			if loc.Size <= 0 || loc.Offset < 0 || loc.Offset+int64(loc.Size) > int64(len(repaired)) {
 				continue
 			}
 			packet := repaired[loc.Offset : loc.Offset+int64(loc.Size)]
-			bodyEnd := findALACBodyEndBit(packet, &track.params)
-			if bodyEnd < 0 || bodyEnd == loc.Size*8 || alacEndTagAt(packet, bodyEnd) {
+			st := inspectALACPacket(packet, &track.params)
+			if !st.Valid() {
 				continue
 			}
-			if patchALACTerminator(repaired, loc.Offset, loc.Size, bodyEnd) {
-				patched++
+			damagedEscape := st.DamagedEscape()
+			if damagedEscape {
+				report.DamagedEscapeFrames++
+				if st.InvisibleDamagedEscape() {
+					report.InvisibleDamagedFrames++
+				}
+			}
+			patched := false
+			if st.NeedsRepair() {
+				if patchALACTerminator(repaired, loc.Offset, loc.Size, st.BodyEndBit) {
+					report.PatchedPackets++
+					patched = true
+				}
+			}
+			if damagedEscape || patched {
+				report.DamagedFrameIndices = append(report.DamagedFrameIndices, i+1)
 			}
 		}
 	}
-	return repaired, patched, nil
+	return repaired, report, nil
+}
+
+// RepairALACTerminators inspects every ALAC audio track in song (a complete
+// flattened MP4/M4A) and patches any ALAC packet lacking a trailing TYPE_END
+// (0b111) element or escape frame with non-zero trailing pad bits, zeroing
+// remaining pad bits. It returns a repaired copy of song and the number of
+// patched packets. Non-ALAC MP4s are returned unchanged with patched == 0.
+//
+// Prefer [RepairALAC] when callers also need damaged escape-frame counts and
+// packet indices.
+func RepairALACTerminators(song []byte) ([]byte, int, error) {
+	repaired, report, err := RepairALAC(song)
+	if err != nil {
+		return nil, 0, err
+	}
+	return repaired, report.PatchedPackets, nil
 }
 
 // ScanALACPackets reads every ALAC packet listed in locs from r using a
@@ -320,11 +472,11 @@ func scanALACPacketsWindow(ctx context.Context, window *sampleWindow, params *AL
 		if err != nil {
 			return fmt.Errorf("mp4: read ALAC packet %d of %d: %w", i+1, len(locs), err)
 		}
-		bodyEnd := findALACBodyEndBit(packet, params)
-		if bodyEnd < 0 {
+		st := inspectALACPacket(packet, params)
+		if !st.Valid() {
 			return fmt.Errorf("mp4: ALAC packet %d of %d does not parse", i+1, len(locs))
 		}
-		if alacEndTagAt(packet, bodyEnd) && len(packet)*8-(bodyEnd+3) <= 8 {
+		if st.CleanTerminator() {
 			continue
 		}
 		if unterminated == 0 {
@@ -336,6 +488,52 @@ func scanALACPacketsWindow(ctx context.Context, window *sampleWindow, params *AL
 		return fmt.Errorf("mp4: %d ALAC packets of %d lack a clean END element (first: packet %d)", unterminated, len(locs), firstUnterminated)
 	}
 	return nil
+}
+
+func inspectALACPacket(packet []byte, params *ALACParams) ALACPacketInspection {
+	bodyEnd, isEscape := findALACBodyEnd(packet, params)
+	if bodyEnd < 0 {
+		return ALACPacketInspection{BodyEndBit: -1, TrailingPadBits: -1}
+	}
+	totalBits := len(packet) * 8
+	padBits := -1
+	hasEnd := false
+	cleanPad := false
+	if bodyEnd+3 <= totalBits {
+		padBits = totalBits - (bodyEnd + 3)
+		hasEnd = alacEndTagAt(packet, bodyEnd)
+		if padBits <= 8 {
+			cleanPad = alacPaddingZero(packet, bodyEnd+3)
+		}
+	}
+	return ALACPacketInspection{
+		BodyEndBit:      bodyEnd,
+		IsEscape:        isEscape,
+		HasEndTag:       hasEnd,
+		TrailingPadBits: padBits,
+		CleanPadding:    cleanPad,
+	}
+}
+
+func alacPaddingZero(packet []byte, padStart int) bool {
+	totalBits := len(packet) * 8
+	if padStart < 0 || padStart > totalBits {
+		return false
+	}
+	byteIdx := padStart >> 3
+	if bitInByte := padStart & 7; bitInByte != 0 {
+		mask := byte(0xff >> uint(bitInByte))
+		if packet[byteIdx]&mask != 0 {
+			return false
+		}
+		byteIdx++
+	}
+	for i := byteIdx; i < len(packet); i++ {
+		if packet[i] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func alacEndTagAt(packet []byte, bodyEnd int) bool {
@@ -352,8 +550,13 @@ func alacEndTagAt(packet []byte, bodyEnd int) bool {
 }
 
 func findALACBodyEndBit(packet []byte, params *ALACParams) int {
+	bodyEnd, _ := findALACBodyEnd(packet, params)
+	return bodyEnd
+}
+
+func findALACBodyEnd(packet []byte, params *ALACParams) (int, bool) {
 	if params.RiceLimit < 1 || params.RiceLimit > 32 {
-		return findALACBodyEndBitSlow(packet, params)
+		return findALACBodyEndSlow(packet, params)
 	}
 	br := fastALACBitReader{
 		buf:       packet,
@@ -361,21 +564,23 @@ func findALACBodyEndBit(packet []byte, params *ALACParams) int {
 	}
 	channelsUsed := 0
 	lastEnd := -1
+	isEscape := false
 	for br.left() >= 3 {
-		channels, isEnd, err := scanALACElementFast(&br, params)
+		channels, isEnd, elemEscape, err := scanALACElementFast(&br, params)
 		if err != nil {
-			return -1
+			return -1, false
 		}
 		if isEnd {
-			return br.pos
+			return br.pos, isEscape
 		}
+		isEscape = isEscape || elemEscape
 		lastEnd = br.pos
 		channelsUsed += channels
 		if channelsUsed >= int(params.Channels) {
-			return lastEnd
+			return lastEnd, isEscape
 		}
 	}
-	return lastEnd
+	return lastEnd, isEscape
 }
 
 type fastALACBitReader struct {
@@ -418,16 +623,16 @@ func (r *fastALACBitReader) skip(n int) error {
 	return nil
 }
 
-func scanALACElementFast(reader *fastALACBitReader, params *ALACParams) (int, bool, error) {
+func scanALACElementFast(reader *fastALACBitReader, params *ALACParams) (int, bool, bool, error) {
 	elem, err := reader.read(3)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	if elem == 7 {
-		return 0, true, nil
+		return 0, true, false, nil
 	}
 	if elem > 1 && elem != 3 {
-		return 0, false, fmt.Errorf("mp4: unsupported ALAC element tag %d", elem)
+		return 0, false, false, fmt.Errorf("mp4: unsupported ALAC element tag %d", elem)
 	}
 
 	channels := 1
@@ -435,11 +640,11 @@ func scanALACElementFast(reader *fastALACBitReader, params *ALACParams) (int, bo
 		channels = 2
 	}
 	if err := reader.skip(16); err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	headerFlags, err := reader.read(4)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	hasSize := (headerFlags >> 3) & 1
 	extraBits := int((headerFlags>>1)&3) << 3
@@ -447,65 +652,65 @@ func scanALACElementFast(reader *fastALACBitReader, params *ALACParams) (int, bo
 
 	bps := int(params.SampleSize) - extraBits + channels - 1
 	if bps < 1 || bps > 32 {
-		return 0, false, fmt.Errorf("mp4: bad ALAC bits-per-sample %d", bps)
+		return 0, false, false, fmt.Errorf("mp4: bad ALAC bits-per-sample %d", bps)
 	}
 	outputSamples := params.MaxSamplesPerFrame
 	if hasSize != 0 {
 		outputSamples, err = reader.read(32)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 	}
 	if outputSamples == 0 || outputSamples > params.MaxSamplesPerFrame {
-		return 0, false, fmt.Errorf("mp4: bad ALAC output samples %d", outputSamples)
+		return 0, false, false, fmt.Errorf("mp4: bad ALAC output samples %d", outputSamples)
 	}
 
 	if notCompressed != 0 {
 		need64 := int64(outputSamples) * int64(channels) * int64(params.SampleSize)
 		if need64 < 0 || need64 > int64(reader.left()) {
-			return 0, false, errALACBitEOF
+			return 0, false, true, errALACBitEOF
 		}
-		return channels, false, reader.skip(int(need64))
+		return channels, false, true, reader.skip(int(need64))
 	}
 
 	if err := reader.skip(16); err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	var riceHistoryMultipliers [2]uint32
 	for ch := 0; ch < channels; ch++ {
 		hdr, err := reader.read(16)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		lpcQuant := (hdr >> 8) & 0x0f
 		riceMult := (hdr >> 5) & 0x07
 		lpcOrder := hdr & 0x1f
 		if lpcQuant == 0 || lpcOrder >= params.MaxSamplesPerFrame {
-			return 0, false, errors.New("mp4: bad ALAC LPC header")
+			return 0, false, false, errors.New("mp4: bad ALAC LPC header")
 		}
 		if err := reader.skip(int(lpcOrder) * 16); err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		riceHistoryMultipliers[ch] = riceMult
 	}
 	if extraBits != 0 {
 		need64 := int64(outputSamples) * int64(channels) * int64(extraBits)
 		if need64 < 0 || need64 > int64(reader.left()) {
-			return 0, false, errALACBitEOF
+			return 0, false, false, errALACBitEOF
 		}
 		if err := reader.skip(int(need64)); err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 	}
 	for ch := 0; ch < channels; ch++ {
 		riceMult := (riceHistoryMultipliers[ch] * uint32(params.RiceHistoryMult)) / 4
 		nextPos, err := skipALACRiceFast(reader.buf, reader.pos, reader.totalBits, int(outputSamples), bps, riceMult, params)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		reader.pos = nextPos
 	}
-	return channels, false, nil
+	return channels, false, false, nil
 }
 
 // skipALACRiceHot is a leaf function with minimal live registers so Go's
@@ -736,36 +941,43 @@ func decodeALACScalarExact(buf []byte, pos, totalBits, k, bps int) (uint32, int,
 }
 
 func findALACBodyEndBitSlow(packet []byte, params *ALACParams) int {
+	bodyEnd, _ := findALACBodyEndSlow(packet, params)
+	return bodyEnd
+}
+
+func findALACBodyEndSlow(packet []byte, params *ALACParams) (int, bool) {
 	reader := newALACBitReader(packet)
 	channelsUsed := 0
 	lastEnd := -1
+	isEscape := false
 	for reader.left() >= 3 {
-		channels, isEnd, err := scanALACElement(reader, params)
+		channels, isEnd, elemEscape, err := scanALACElement(reader, params)
 		if err != nil {
-			return -1
+			return -1, false
 		}
 		if isEnd {
-			return reader.pos
+			return reader.pos, isEscape
 		}
+		isEscape = isEscape || elemEscape
 		lastEnd = reader.pos
 		channelsUsed += channels
 		if channelsUsed >= int(params.Channels) {
-			return lastEnd
+			return lastEnd, isEscape
 		}
 	}
-	return lastEnd
+	return lastEnd, isEscape
 }
 
-func scanALACElement(reader *alacBitReader, params *ALACParams) (int, bool, error) {
+func scanALACElement(reader *alacBitReader, params *ALACParams) (int, bool, bool, error) {
 	elem, err := reader.read(3)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	if elem == 7 {
-		return 0, true, nil
+		return 0, true, false, nil
 	}
 	if elem > 1 && elem != 3 {
-		return 0, false, fmt.Errorf("mp4: unsupported ALAC element tag %d", elem)
+		return 0, false, false, fmt.Errorf("mp4: unsupported ALAC element tag %d", elem)
 	}
 
 	channels := 1
@@ -773,73 +985,73 @@ func scanALACElement(reader *alacBitReader, params *ALACParams) (int, bool, erro
 		channels = 2
 	}
 	if err := reader.skip(16); err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	hasSize, err := reader.read(1)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	extraBitsRaw, err := reader.read(2)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	extraBits := int(extraBitsRaw) << 3
 	bps := int(params.SampleSize) - extraBits + channels - 1
 	if bps < 1 || bps > 32 {
-		return 0, false, fmt.Errorf("mp4: bad ALAC bits-per-sample %d", bps)
+		return 0, false, false, fmt.Errorf("mp4: bad ALAC bits-per-sample %d", bps)
 	}
 	notCompressed, err := reader.read(1)
 	if err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	outputSamples := params.MaxSamplesPerFrame
 	if hasSize != 0 {
 		outputSamples, err = reader.read(32)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 	}
 	if outputSamples == 0 || outputSamples > params.MaxSamplesPerFrame {
-		return 0, false, fmt.Errorf("mp4: bad ALAC output samples %d", outputSamples)
+		return 0, false, false, fmt.Errorf("mp4: bad ALAC output samples %d", outputSamples)
 	}
 
 	if notCompressed != 0 {
 		need := int(outputSamples) * channels * int(params.SampleSize)
 		if reader.left() < need {
-			return 0, false, errALACBitEOF
+			return 0, false, true, errALACBitEOF
 		}
-		return channels, false, reader.skip(need)
+		return channels, false, true, reader.skip(need)
 	}
 
 	if _, err := reader.read(8); err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	if _, err := reader.read(8); err != nil {
-		return 0, false, err
+		return 0, false, false, err
 	}
 	var riceHistoryMultipliers [2]uint32
 	for channel := 0; channel < channels; channel++ {
 		if _, err := reader.read(4); err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		lpcQuant, err := reader.read(4)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		riceHistoryMultiplier, err := reader.read(3)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		lpcOrder, err := reader.read(5)
 		if err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 		if lpcQuant == 0 || lpcOrder >= params.MaxSamplesPerFrame {
-			return 0, false, errors.New("mp4: bad ALAC LPC header")
+			return 0, false, false, errors.New("mp4: bad ALAC LPC header")
 		}
 		for i := uint32(0); i < lpcOrder; i++ {
 			if _, err := reader.readSigned(16); err != nil {
-				return 0, false, err
+				return 0, false, false, err
 			}
 		}
 		riceHistoryMultipliers[channel] = riceHistoryMultiplier
@@ -847,19 +1059,19 @@ func scanALACElement(reader *alacBitReader, params *ALACParams) (int, bool, erro
 	if extraBits != 0 {
 		need := int(outputSamples) * channels * extraBits
 		if reader.left() < need {
-			return 0, false, errALACBitEOF
+			return 0, false, false, errALACBitEOF
 		}
 		if err := reader.skip(need); err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 	}
 	for channel := 0; channel < channels; channel++ {
 		riceHistoryMultiplier := (riceHistoryMultipliers[channel] * uint32(params.RiceHistoryMult)) / 4
 		if err := skipALACRice(reader, int(outputSamples), bps, riceHistoryMultiplier, params); err != nil {
-			return 0, false, err
+			return 0, false, false, err
 		}
 	}
-	return channels, false, nil
+	return channels, false, false, nil
 }
 
 func skipALACRice(reader *alacBitReader, samples, bps int, riceHistoryMultiplier uint32, params *ALACParams) error {
