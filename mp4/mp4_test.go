@@ -1025,6 +1025,149 @@ func TestRepairALACTerminatorsAndVerifyMP4Layout(t *testing.T) {
 	}
 }
 
+func TestALACEscapeFrameStrictTailDetectionAndRepair(t *testing.T) {
+	// Full 24-bit stereo 4096-sample escape frame (24580 bytes) matching Apple Music's
+	// real packaging layout: 23-bit header + 196608-bit PCM + 3-bit END + 6-bit pad.
+	params24 := ALACParams{
+		MaxSamplesPerFrame: 4096,
+		SampleSize:         24,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+	}
+	makeEscape24 := func(tail4 [4]byte) []byte {
+		pkt := make([]byte, 24580)
+		// 3-bit CPE (1), 4-bit inst (0), 12-bit unused (0), hasSize=0, extraBits=0, notCompressed=1
+		pkt[0] = 0b001_0000_0
+		pkt[1] = 0
+		pkt[2] = 0b000_0_00_1_0
+		// Tail 4 bytes (bytes 24576..24579)
+		copy(pkt[24576:], tail4[:])
+		return pkt
+	}
+
+	// 1. Canonical clean escape frame: bit 0 of byte 24578 = 1, byte 24579 = 0xC0 (111 + 000000).
+	clean := makeEscape24([4]byte{0x12, 0x34, 0x55, 0xC0})
+	st := InspectALACPacket(clean, params24)
+	if !st.Valid() || !st.IsEscape || !st.HasEndTag || !st.CleanPadding || st.DamagedEscape() || st.NeedsRepair() || !st.CleanTerminator() {
+		t.Fatalf("clean escape inspection = %+v, want clean escape frame", st)
+	}
+	if st.BodyEndBit != 196631 || st.TrailingPadBits != 6 {
+		t.Fatalf("clean escape bit offsets = (bodyEnd=%d, pad=%d), want (196631, 6)", st.BodyEndBit, st.TrailingPadBits)
+	}
+
+	// 2. Visible damaged escape frame: glibc 0x6010 chunk size overwrite (`10 60 00 00`).
+	visible := makeEscape24([4]byte{0x10, 0x60, 0x00, 0x00})
+	st = InspectALACPacket(visible, params24)
+	if !st.Valid() || !st.IsEscape || st.HasEndTag || !st.DamagedEscape() || st.InvisibleDamagedEscape() || !st.NeedsRepair() || st.CleanTerminator() {
+		t.Fatalf("visible damaged escape inspection = %+v", st)
+	}
+
+	// 3. "Invisible" damaged escape frame: END tag happens to be 111 but trailing 6 pad bits are
+	// non-zero (e.g. real-world tail 111111101 -> penultimate LSB 1, last byte 0xFD).
+	invisible := makeEscape24([4]byte{0xab, 0xcd, 0x01, 0xFD})
+	st = InspectALACPacket(invisible, params24)
+	if !st.Valid() || !st.IsEscape || !st.HasEndTag || st.CleanPadding || !st.DamagedEscape() || !st.InvisibleDamagedEscape() || !st.NeedsRepair() || st.CleanTerminator() {
+		t.Fatalf("invisible damaged escape inspection = %+v", st)
+	}
+
+	// VerifyMP4Layout must reject the invisible damaged escape frame.
+	invisibleMP4 := minimalALACMP4WithParams(params24, [][]byte{clean, visible, invisible})
+	if err := VerifyMP4Layout(context.Background(), bytes.NewReader(invisibleMP4), int64(len(invisibleMP4))); err == nil {
+		t.Fatal("VerifyMP4Layout accepted MP4 with damaged escape frames")
+	}
+
+	// RepairALAC patches both visible (#2) and invisible (#3) escape frames and reports exact counts/indices.
+	repaired, report, err := RepairALAC(invisibleMP4)
+	if err != nil {
+		t.Fatalf("RepairALAC = %v", err)
+	}
+	if report.PatchedPackets != 2 || report.DamagedEscapeFrames != 2 || report.InvisibleDamagedFrames != 1 || report.TotalPackets != 3 || report.SamplesPerFrame != 4096 {
+		t.Fatalf("RepairALAC report = %+v, want patched=2 damaged=2 invisible=1 total=3 spf=4096", report)
+	}
+	if len(report.DamagedFrameIndices) != 2 || report.DamagedFrameIndices[0] != 2 || report.DamagedFrameIndices[1] != 3 {
+		t.Fatalf("DamagedFrameIndices = %v, want [2 3]", report.DamagedFrameIndices)
+	}
+
+	// After repair, VerifyMP4Layout passes and a second RepairALAC is an idempotent no-op.
+	if err := VerifyMP4Layout(context.Background(), bytes.NewReader(repaired), int64(len(repaired))); err != nil {
+		t.Fatalf("VerifyMP4Layout(repaired) = %v", err)
+	}
+	again, report2, err := RepairALAC(repaired)
+	if err != nil || report2.PatchedPackets != 0 || report2.DamagedEscapeFrames != 0 || !bytes.Equal(again, repaired) {
+		t.Fatalf("second RepairALAC = (report=%+v, err=%v)", report2, err)
+	}
+
+	// Verify invisible-only MP4 is also rejected before repair and reported accurately.
+	invOnly := minimalALACMP4WithParams(params24, [][]byte{invisible})
+	if err := VerifyMP4Layout(context.Background(), bytes.NewReader(invOnly), int64(len(invOnly))); err == nil {
+		t.Fatal("VerifyMP4Layout accepted invisible-only damaged escape frame")
+	}
+	_, invReport, err := RepairALAC(invOnly)
+	if err != nil || invReport.PatchedPackets != 1 || invReport.DamagedEscapeFrames != 1 || invReport.InvisibleDamagedFrames != 1 {
+		t.Fatalf("RepairALAC(invOnly) = (report=%+v, err=%v)", invReport, err)
+	}
+
+	// Verify PatchALACPacketTerminator works standalone on a copy of the invisible packet.
+	patchedInv := bytes.Clone(invisible)
+	if !PatchALACPacketTerminator(patchedInv, st.BodyEndBit) {
+		t.Fatal("PatchALACPacketTerminator returned false")
+	}
+	if patchedInv[24579] != 0xC0 || patchedInv[24578]&1 != 1 {
+		t.Fatalf("patched tail = %02x %02x, want LSB=1 and 0xC0", patchedInv[24578], patchedInv[24579])
+	}
+	if after := InspectALACPacket(patchedInv, params24); !after.CleanTerminator() || after.DamagedEscape() {
+		t.Fatalf("after PatchALACPacketTerminator inspection = %+v", after)
+	}
+}
+
+func minimalALACMP4WithParams(params ALACParams, packets [][]byte) []byte {
+	ftyp := mp4Box("ftyp", append([]byte("M4A \x00\x00\x00\x00M4A "), []byte("mp42")...))
+	var mdatBody []byte
+	for _, p := range packets {
+		mdatBody = append(mdatBody, p...)
+	}
+	mdat := mp4Box("mdat", mdatBody)
+	chunkOffset := uint32(len(ftyp) + 8)
+
+	cookie := make([]byte, 28)
+	binary.BigEndian.PutUint32(cookie[4:8], params.MaxSamplesPerFrame)
+	cookie[9] = params.SampleSize
+	cookie[10] = params.RiceHistoryMult
+	cookie[11] = params.RiceInitialHistory
+	cookie[12] = params.RiceLimit
+	cookie[13] = params.Channels
+	entryPayload := append(make([]byte, 28), mp4Box("alac", cookie)...)
+	entry := mp4Box("alac", entryPayload)
+
+	stsd := mp4Box("stsd", append([]byte{0, 0, 0, 0, 0, 0, 0, 1}, entry...))
+	stszBody := make([]byte, 12+4*len(packets))
+	binary.BigEndian.PutUint32(stszBody[8:12], uint32(len(packets)))
+	for i, p := range packets {
+		binary.BigEndian.PutUint32(stszBody[12+i*4:16+i*4], uint32(len(p)))
+	}
+	stsz := mp4Box("stsz", stszBody)
+	stscBody := make([]byte, 20)
+	binary.BigEndian.PutUint32(stscBody[4:8], 1)
+	binary.BigEndian.PutUint32(stscBody[8:12], 1)
+	binary.BigEndian.PutUint32(stscBody[12:16], uint32(len(packets)))
+	binary.BigEndian.PutUint32(stscBody[16:20], 1)
+	stsc := mp4Box("stsc", stscBody)
+	stcoBody := make([]byte, 12)
+	binary.BigEndian.PutUint32(stcoBody[4:8], 1)
+	binary.BigEndian.PutUint32(stcoBody[8:12], chunkOffset)
+	stco := mp4Box("stco", stcoBody)
+	stbl := mp4Box("stbl", bytes.Join([][]byte{stsd, stsz, stsc, stco}, nil))
+	minf := mp4Box("minf", stbl)
+	hdlr := mp4Box("hdlr", append([]byte{0, 0, 0, 0, 0, 0, 0, 0}, append([]byte("soun"), make([]byte, 12)...)...))
+	mdia := mp4Box("mdia", bytes.Join([][]byte{hdlr, minf}, nil))
+	tkhd := mp4Box("tkhd", make([]byte, 20))
+	trak := mp4Box("trak", bytes.Join([][]byte{tkhd, mdia}, nil))
+	moov := mp4Box("moov", trak)
+	return bytes.Join([][]byte{ftyp, mdat, moov}, nil)
+}
+
 func mdatPayload(t *testing.T, data []byte) []byte {
 	t.Helper()
 	for pos := 0; pos <= len(data)-8; {
