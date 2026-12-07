@@ -720,15 +720,16 @@ func scanALACElementFast(reader *fastALACBitReader, params *ALACParams) (int, bo
 	return channels, false, false, nil
 }
 
-// skipALACRiceHot is a leaf function with minimal live registers so Go's
-// register allocator keeps loop state in GPRs with zero stack spills. Caller
-// guarantees signModifier == 0, fastBitLimit == (len(buf)-8)*8 >= 0,
-// 1 <= limit < 32, and 1 <= bps <= 32, so every iteration has at least 57
-// readable bits (enough for the worst-case 9+32=41 bit escape scalar) without
-// per-sample slice bounds checks.
+// skipALACRiceHotPureGo is the pure-Go fallback (and reference oracle) for
+// skipALACRiceHot. It is kept noinline with minimal live registers so Go's
+// register allocator keeps loop state in GPRs. Caller guarantees
+// signModifier == 0, fastBitLimit == (len(buf)-8)*8 >= 0, 1 <= limit < 32, and
+// 1 <= bps <= 32, so every iteration has at least 57 readable bits (enough for
+// the worst-case 9+32=41 bit escape scalar) without per-sample slice bounds
+// checks.
 //
 //go:noinline
-func skipALACRiceHot(
+func skipALACRiceHotPureGo(
 	basePtr unsafe.Pointer,
 	pos, fastBitLimit, rem, bps, limit int,
 	history, riceMult uint32,
