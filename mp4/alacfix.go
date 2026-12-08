@@ -189,6 +189,10 @@ type ALACRepairReport struct {
 	// overwritten tail still left 0b111 in the TYPE_END slot with non-zero pad
 	// bits.
 	InvisibleDamagedFrames int
+	// ConcealedEscapeFrames is the number of damaged uncompressed escape frames
+	// whose overwritten final sample was smoothed via [ConcealALACEscapePacket]
+	// (only populated when [ALACRepairOptions.ConcealEscapeSamples] is enabled).
+	ConcealedEscapeFrames int
 	// DamagedFrameIndices holds the 1-based packet indices of damaged escape
 	// frames (or patched non-escape frames), in ascending order.
 	DamagedFrameIndices []int
@@ -310,6 +314,15 @@ type alacTrackData struct {
 	locs   []SampleLocation
 }
 
+// ALACRepairOptions configures [RepairALACWithOptions].
+type ALACRepairOptions struct {
+	// ConcealEscapeSamples enables perceptually lossless (lossy) two-sided AR24
+	// single-sample error concealment via [ConcealALACEscapePacket] on damaged
+	// uncompressed escape frames before normalizing TYPE_END and zero padding.
+	// Leave false (default) to patch terminators only without altering PCM bits.
+	ConcealEscapeSamples bool
+}
+
 // RepairALAC inspects every ALAC audio track in song (a complete flattened
 // MP4/M4A), patches any packet lacking a trailing TYPE_END (0b111) element or
 // any uncompressed escape frame with non-zero trailing pad bits, and returns a
@@ -319,6 +332,12 @@ type alacTrackData struct {
 // Patching restores decodability for strict decoders, not the original PCM
 // samples on upstream-damaged Apple Music escape frames.
 func RepairALAC(song []byte) ([]byte, ALACRepairReport, error) {
+	return RepairALACWithOptions(song, ALACRepairOptions{})
+}
+
+// RepairALACWithOptions behaves like [RepairALAC] while honoring opts (such as
+// opt-in single-sample error concealment on damaged escape frames).
+func RepairALACWithOptions(song []byte, opts ALACRepairOptions) ([]byte, ALACRepairReport, error) {
 	tracks, err := findALACRepairTracks(song)
 	if err != nil {
 		return nil, ALACRepairReport{}, err
@@ -352,7 +371,21 @@ func RepairALAC(song []byte) ([]byte, ALACRepairReport, error) {
 				}
 			}
 			patched := false
-			if st.NeedsRepair() {
+			if damagedEscape && opts.ConcealEscapeSamples {
+				var nextPkt []byte
+				if i+1 < len(track.locs) {
+					nloc := track.locs[i+1]
+					if nloc.Size > 0 && nloc.Offset >= 0 && nloc.Offset+int64(nloc.Size) <= int64(len(repaired)) {
+						nextPkt = repaired[nloc.Offset : nloc.Offset+int64(nloc.Size)]
+					}
+				}
+				if ConcealALACEscapePacket(packet, nextPkt, track.params) {
+					report.ConcealedEscapeFrames++
+					report.PatchedPackets++
+					patched = true
+				}
+			}
+			if !patched && st.NeedsRepair() {
 				if patchALACTerminator(repaired, loc.Offset, loc.Size, st.BodyEndBit) {
 					report.PatchedPackets++
 					patched = true

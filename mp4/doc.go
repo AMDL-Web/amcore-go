@@ -11,9 +11,10 @@
 //     emitting noise.
 //   - ISO/IEC 14496-12 loudness (moov/trak/udta/ludt: tlou & alou) parsing and
 //     Apple Sound Check gain calculation ([ReadLoudness], [Loudness]).
-//   - Pure-Go ALAC packet inspection, escape-frame tail validation, and
-//     terminator repair ([InspectALACPacket], [PatchALACPacketTerminator],
-//     [RepairALAC], [RepairALACTerminators]) plus MP4 box/sample/ALAC layout
-//     verification ([VerifyMP4Layout], [ScanALACPackets]) without external
-//     subprocesses.
+//   - Pure-Go ALAC packet inspection, escape-frame tail validation, terminator
+//     repair, and opt-in two-sided AR24 single-sample error concealment
+//     ([InspectALACPacket], [PatchALACPacketTerminator], [ConcealALACEscapePacket],
+//     [RepairALAC], [RepairALACWithOptions], [RepairALACTerminators]) plus MP4
+//     box/sample/ALAC layout verification ([VerifyMP4Layout], [ScanALACPackets])
+//     without external subprocesses.
 package mp4
