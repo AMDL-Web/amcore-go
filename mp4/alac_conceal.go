@@ -39,7 +39,7 @@ const (
 // non-escape packets (or unsupported bit depths / layouts).
 func ConcealALACEscapePacket(packet, nextPacket []byte, params ALACParams) bool {
 	st := inspectALACPacket(packet, &params)
-	if !st.DamagedEscape() || st.TrailingPadBits < 0 {
+	if !st.DamagedEscape() || st.TrailingPadBits < 0 || st.TrailingPadBits > 8 {
 		return false
 	}
 	sampleBits := int(params.SampleSize)
@@ -77,11 +77,28 @@ func ConcealALACEscapePacket(packet, nextPacket []byte, params ALACParams) bool 
 		return false
 	}
 
-	// Optionally decode only the first concealARHalfOrder samples of nextPacket.
+	// Optionally decode only the first concealARHalfOrder intact samples of nextPacket.
 	var nextL, nextR []int32
 	if len(nextPacket) > 0 {
-		if nl, nr, nextCh, err := decodeALACPacketPrefix(nextPacket, &params, concealARHalfOrder); err == nil && nextCh == channels && len(nl) > 0 {
-			nextL, nextR = nl, nr
+		nextKeep := concealARHalfOrder
+		// If nextPacket is itself a short damaged escape frame, cap prefix
+		// decoding to whole sample frames strictly before its CBCS clear tail
+		// so corrupted trailing samples never bias the predictor.
+		if nst := inspectALACPacket(nextPacket, &params); nst.DamagedEscape() {
+			nextClearStartBit := (len(nextPacket) / 16) * 16 * 8
+			nextHeaderBits := 23
+			if len(nextPacket) >= 3 && (nextPacket[2]>>4)&1 != 0 {
+				nextHeaderBits = 55
+			}
+			intactNext := (nextClearStartBit - nextHeaderBits) / (channels * sampleBits)
+			if intactNext < nextKeep {
+				nextKeep = intactNext
+			}
+		}
+		if nextKeep > 0 {
+			if nl, nr, nextCh, err := decodeALACPacketPrefix(nextPacket, &params, nextKeep); err == nil && nextCh == channels && len(nl) > 0 {
+				nextL, nextR = nl, nr
+			}
 		}
 	}
 

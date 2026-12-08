@@ -224,11 +224,68 @@ func TestConcealALACEscapePacketGuardsCleanAndNonEscape(t *testing.T) {
 		t.Fatalf("clean escape packet must not be mutated")
 	}
 
+	// Excess trailing padding (>8 pad bits) with intact END tag must not alter PCM.
+	overPadded := append(append([]byte(nil), cleanPkt...), 0x00)
+	overPaddedOrig := append([]byte(nil), overPadded...)
+	if ConcealALACEscapePacket(overPadded, nil, params) {
+		t.Fatalf("expected over-padded escape packet to return false")
+	}
+	if !bytes.Equal(overPadded, overPaddedOrig) {
+		t.Fatalf("over-padded escape packet must not be mutated")
+	}
+
 	// Unsupported sample size (32-bit) must return false without mutating.
 	params32 := params
 	params32.SampleSize = 32
 	if ConcealALACEscapePacket(cleanPkt, nil, params32) {
 		t.Fatalf("expected 32-bit escape packet to return false")
+	}
+}
+
+func TestConcealALACEscapePacketIgnoresCorruptTailOfShortDamagedNextEscape(t *testing.T) {
+	t.Parallel()
+	const fl = 4096
+	params := ALACParams{
+		MaxSamplesPerFrame: fl,
+		SampleSize:         24,
+		RiceHistoryMult:    40,
+		RiceInitialHistory: 10,
+		RiceLimit:          14,
+		Channels:           2,
+	}
+	l0, r0 := makeSmoothWave(fl, 24, 300)
+	trueR := r0[fl-1]
+	pkt0 := buildTestEscapePacket(t, 24, 2, l0, r0, []byte{0x10, 0x60, 0x00, 0x00})
+
+	// Build a short 2-sample partial escape frame whose clear tail overwrites
+	// sample #2 with extreme garbage; concealment must cap/skip the corrupt tail
+	// and fall back cleanly without being pulled toward the extreme garbage.
+	var bw concealBitWriter
+	// CPE(1), hasSize(1)=1, shift=0, notCompressed(1)=1
+	bw.write((1<<20)|(1<<3)|1, 23)
+	bw.write(2, 32) // 2 samples
+	l1, r1 := makeSmoothWave(2, 24, 300+fl)
+	const mask24 = (1 << 24) - 1
+	for i := 0; i < 2; i++ {
+		bw.write(uint32(l1[i])&mask24, 24)
+		bw.write(uint32(r1[i])&mask24, 24)
+	}
+	bw.write(0b111, 3)
+	nextShort := bw.buf
+	// Overwrite clear tail (from byte 16 onward) with extreme garbage (0x7F/0x00).
+	for i := (len(nextShort) / 16) * 16; i < len(nextShort); i++ {
+		nextShort[i] = 0x7F
+	}
+
+	if ok := ConcealALACEscapePacket(pkt0, nextShort, params); !ok {
+		t.Fatalf("expected concealment to succeed when followed by short damaged escape")
+	}
+	_, gotR, _, _, err := readALACEscapePCM(pkt0, &params)
+	if err != nil {
+		t.Fatalf("readALACEscapePCM: %v", err)
+	}
+	if math.Abs(float64(gotR[fl-1]-trueR)) > 128 {
+		t.Fatalf("corrupt short successor biased prediction: got=%d true=%d", gotR[fl-1], trueR)
 	}
 }
 
